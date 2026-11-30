@@ -21,7 +21,8 @@ public sealed record ExecutionOrderResult(
     string Mode,          // "SIMULATED" | "DRY_RUN" | "LIVE"
     string? VenueOrderId,
     string Message,
-    decimal? ExecutedQuantity = null
+    decimal? ExecutedQuantity = null,
+    decimal FeeUsdt = 0m
 );
 
 public interface IOrderExecutionGateway

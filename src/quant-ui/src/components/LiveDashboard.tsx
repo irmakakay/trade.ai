@@ -1,3 +1,4 @@
+import { useEffect as _qcUseEffect, useState as _qcUseState } from "react";
 import React, { useEffect, useRef, useState } from "react";
 import { createChart, IChartApi, ISeriesApi, LineData, Time } from "lightweight-charts";
 
@@ -229,6 +230,8 @@ export const LiveDashboard: React.FC = () => {
           </div>
         </div>
 
+        <FeeLedgerCard />
+
         <div style={{ background: "#0f172a", border: "1px solid #1e293b", borderRadius: "10px", padding: "12px" }}>
           <div style={{ fontSize: "11px", color: "#94a3b8", fontWeight: 600 }}>NN GENERATIONS TRAINED</div>
           <div style={{ fontSize: "18px", fontWeight: 700, marginTop: "4px", color: "#c084fc" }}>
@@ -344,3 +347,57 @@ export const LiveDashboard: React.FC = () => {
     </div>
   );
 };
+
+function FeeLedgerCard() {
+  const [fees, setFees] = _qcUseState<{
+    total_fees_usdt: number;
+    live_fees_usdt: number;
+    dry_run_fees_usdt: number;
+    simulated_fees_usdt: number;
+    live_orders: number;
+    dry_run_orders: number;
+    simulated_orders: number;
+    open_live_positions: number;
+    pinned_checkpoints: number;
+  } | null>(null);
+
+  _qcUseEffect(() => {
+    let active = true;
+    const load = async () => {
+      try {
+        const res = await fetch("/api/v1/telemetry/fees", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (active) setFees(data);
+      } catch {
+        // Non-fatal polling retry
+      }
+    };
+    load();
+    const id = window.setInterval(load, 5000);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, []);
+
+  const totalFees = Number(fees?.total_fees_usdt ?? 0);
+  const liveFees = Number(fees?.live_fees_usdt ?? 0);
+  const drySimFees = Number(fees?.dry_run_fees_usdt ?? 0) + Number(fees?.simulated_fees_usdt ?? 0);
+  const totalOrders =
+    Number(fees?.live_orders ?? 0) +
+    Number(fees?.dry_run_orders ?? 0) +
+    Number(fees?.simulated_orders ?? 0);
+
+  return (
+    <div style={{ background: "#0f172a", border: "1px solid #1e293b", borderRadius: "10px", padding: "12px" }}>
+      <div style={{ fontSize: "11px", color: "#94a3b8", fontWeight: 600 }}>TOTAL FEES TAKEN</div>
+      <div style={{ fontSize: "18px", fontWeight: 700, marginTop: "4px", color: "#f59e0b" }}>
+        ${totalFees.toFixed(4)} <span style={{ fontSize: "12px", color: "#64748b" }}>({totalOrders} fills)</span>
+      </div>
+      <div style={{ fontSize: "11px", color: "#64748b", marginTop: "4px" }}>
+        Live: <span style={{ color: "#38bdf8" }}>${liveFees.toFixed(4)}</span> · Sim/Dry: ${drySimFees.toFixed(4)} · Open Live: {fees?.open_live_positions ?? 0} · Pinned NN: {fees?.pinned_checkpoints ?? 0}
+      </div>
+    </div>
+  );
+}

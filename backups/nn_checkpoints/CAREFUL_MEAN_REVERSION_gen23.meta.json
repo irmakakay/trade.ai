@@ -1,0 +1,25 @@
+{
+  "profile_key": "CAREFUL_MEAN_REVERSION",
+  "version_tag": "CAREFUL_MEAN_REVERSION_gen23",
+  "ohlcv_symbols": [
+    "BTCUSDT",
+    "ETHUSDT",
+    "SOLUSDT"
+  ],
+  "generation_count": 23,
+  "generation_by_profile": {
+    "CAREFUL_MEAN_REVERSION": 23
+  },
+  "promoted_streak_by_profile": {
+    "CAREFUL_MEAN_REVERSION": 2
+  },
+  "oos": {
+    "episodes": 30,
+    "avg_sharpe": 0.49398333333333333,
+    "net_pnl": 32.52227351,
+    "win_rate": 0.8333333333333334
+  },
+  "confidence": 0.8675,
+  "live_gate_open": true,
+  "weights_frozen": false
+}

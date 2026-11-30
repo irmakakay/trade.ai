@@ -46,6 +46,8 @@ public sealed class AgentSwarmHostedService : BackgroundService
     // Tracks carried open positions across generations per (ProfileKey, Symbol) so agents
     // do not pay repeated 10 bps entry taker fees when continuing an existing trend slice.
     private readonly ConcurrentDictionary<string, CarriedPositionState> _carriedPositions = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (decimal OriginalEntryPrice, decimal LastMarkPrice)> _carriedPriceState = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Queue<decimal>> _sharedPriceWindows = new(StringComparer.OrdinalIgnoreCase);
 
     public AgentSwarmHostedService(
         IQuantApiClient apiClient,
@@ -125,11 +127,17 @@ public sealed class AgentSwarmHostedService : BackgroundService
 
         bool allowSyntheticTrading = _config.GetValue<bool>("ALLOW_SYNTHETIC_TRADING", false);
         bool enableSignalEntryGate = _config.GetValue<bool>("ENABLE_SIGNAL_ENTRY_GATE", false);
+        bool useDynamicIntradayAtr = _config.GetValue<bool>("USE_DYNAMIC_INTRADAY_ATR", false);
+        decimal minIntradayAtrPct = _config.GetValue<decimal>("MIN_INTRADAY_ATR_PCT", 0.0015m);
+        decimal maxIntradayAtrPct = _config.GetValue<decimal>("MAX_INTRADAY_ATR_PCT", 0.0045m);
+        decimal minEntryRangeBps = _config.GetValue<decimal>("MIN_ENTRY_RANGE_BPS", 15.0m);
+        decimal minTakeProfitRr = _config.GetValue<decimal>("MIN_TAKE_PROFIT_RR", 1.20m);
+        decimal maxTakeProfitRr = _config.GetValue<decimal>("MAX_TAKE_PROFIT_RR", 2.20m);
 
         var openQuantities = new Dictionary<string, decimal>();
-        var entryPrices = new Dictionary<string, decimal>();
+        var originalEntryPrices = new Dictionary<string, decimal>();
+        var episodeMarkPrices = new Dictionary<string, decimal>();
         var latestPrices = new Dictionary<string, decimal>();
-        var priceWindows = new Dictionary<string, Queue<decimal>>(StringComparer.OrdinalIgnoreCase);
         var moves = new List<ExecutedMoveRecord>();
 
         using var durationCts = new CancellationTokenSource(TimeSpan.FromSeconds(maxSeconds));
@@ -164,76 +172,98 @@ public sealed class AgentSwarmHostedService : BackgroundService
                 }
 
                 latestPrices[tick.Symbol] = tick.Price;
-                if (!priceWindows.TryGetValue(tick.Symbol, out var win))
+                var sharedWin = _sharedPriceWindows.GetOrAdd(tick.Symbol, _ => new Queue<decimal>(181));
+                Queue<decimal> winSnapshot;
+                lock (sharedWin)
                 {
-                    win = new Queue<decimal>(17);
-                    priceWindows[tick.Symbol] = win;
+                    sharedWin.Enqueue(tick.Price);
+                    if (sharedWin.Count > 180) sharedWin.Dequeue();
+                    winSnapshot = new Queue<decimal>(sharedWin.ToArray());
                 }
-                win.Enqueue(tick.Price);
-                if (win.Count > 16) win.Dequeue();
 
                 ticksProcessed++;
 
-                // 1. Entry or Carried Position Adoption (gated by strat.EntryThreshold when enabled)
-                if (openQuantities.Count == 0 && entryPrices.Count == 0 && candidateSymbols.Contains(tick.Symbol))
+                // 1. Unconditional Carried Position Adoption (per Profile + Replica) BEFORE Entry Signal Gate
+                if (openQuantities.Count == 0 && originalEntryPrices.Count == 0 && candidateSymbols.Contains(tick.Symbol))
                 {
-                    if (enableSignalEntryGate && !PassesEntrySignalGate(slot.ProfileKey, strat.EntryThreshold, win))
+                    string carryPrefix = $"{slot.ProfileKey}:{slot.ReplicaIndex}:";
+                    string? pendingCarryKey = isCarryMode
+                        ? _carriedPositions.Keys.FirstOrDefault(k => k.StartsWith(carryPrefix, StringComparison.OrdinalIgnoreCase))
+                        : null;
+
+                    if (pendingCarryKey is not null)
                     {
-                        continue;
-                    }
-                    string carryKey = $"{slot.ProfileKey}:{tick.Symbol}";
-
-                    if (isCarryMode && _carriedPositions.TryRemove(carryKey, out var carried) && carried.Quantity > 0m)
-                    {
-                        // Re-lock slice in API mutex without paying a duplicate 10 bps entry taker fee
-                        var claim = await _apiClient.ClaimSymbolSliceAsync(
-                            new ShareSliceClaimRequest(
-                                agentId,
-                                slot.PoolInstanceId,
-                                tick.Symbol,
-                                strat.MaxSliceClaimPct,
-                                "LONG_ACCUMULATING"),
-                            linkedCts.Token);
-
-                        decimal activeQty = (claim is { Claimed: true, ReservedQuantity: > 0m })
-                            ? claim.ReservedQuantity
-                            : carried.Quantity;
-
-                        // Only charge taker fee on net incremental quantity added above the carried position
-                        decimal incrementalQty = Math.Max(0m, activeQty - carried.Quantity);
-                        decimal deltaFee = Math.Round(incrementalQty * tick.Price * MakerFeeRate, 8);
-
-                        // Mark-to-market baseline from current tick price for this episode's delta PnL
-                        openQuantities[tick.Symbol] = activeQty;
-                        entryPrices[tick.Symbol] = tick.Price;
-                        realizedPnlUsdt -= deltaFee;
-
-                        initialNotionalUsdt = activeQty * tick.Price;
-                        peakEquityUsdt = initialNotionalUsdt - deltaFee;
-                        prevEquityUsdt = peakEquityUsdt;
-
-                        if (incrementalQty > 0m)
+                        string pendingSym = pendingCarryKey.Substring(carryPrefix.Length);
+                        if (!string.Equals(tick.Symbol, pendingSym, StringComparison.OrdinalIgnoreCase))
                         {
-                            var orderRes = await _executionGateway.SubmitOrderAsync(
-                                new ExecutionOrderRequest(Guid.NewGuid(), tick.Symbol, "buy", incrementalQty, tick.Price, strat.IsPromotedLive, slot.ReplicaIndex, strat.ModelConfidence, strat.ExpectedEdgeBps, "ENTRY", slot.ProfileKey, isSyntheticTick),
-                                linkedCts.Token);
-                            if (!orderRes.Accepted)
-                            {
-                                _logger.LogWarning("[Agent {AgentId}] Carry delta order rejected ({Provider}/{Mode}): {Msg}",
-                                    agentId, orderRes.Provider, orderRes.Mode, orderRes.Message);
-                            }
+                            continue; // Wait for the carried symbol's tick instead of opening a second symbol
                         }
 
-                        moves.Add(new ExecutedMoveRecord(
-                            tick.Symbol,
-                            "CARRY_INHERIT_SLICE",
-                            activeQty,
-                            tick.Price,
-                            deltaFee,
-                            tick.TimestampMs));
+                        if (_carriedPositions.TryRemove(pendingCarryKey, out var carried) && carried.Quantity > 0m)
+                        {
+                            _carriedPriceState.TryRemove(pendingCarryKey, out var priceState);
+                            decimal markBasis = priceState.LastMarkPrice > 0m ? priceState.LastMarkPrice : tick.Price;
+                            decimal origBasis = priceState.OriginalEntryPrice > 0m ? priceState.OriginalEntryPrice : markBasis;
+
+                            var claim = await _apiClient.ClaimSymbolSliceAsync(
+                                new ShareSliceClaimRequest(
+                                    agentId,
+                                    slot.PoolInstanceId,
+                                    tick.Symbol,
+                                    strat.MaxSliceClaimPct,
+                                    "LONG_ACCUMULATING"),
+                                linkedCts.Token);
+
+                            decimal activeQty = (claim is { Claimed: true, ReservedQuantity: > 0m })
+                                ? claim.ReservedQuantity
+                                : carried.Quantity;
+
+                            decimal incrementalQty = Math.Max(0m, activeQty - carried.Quantity);
+                            decimal deltaFee = Math.Round(incrementalQty * tick.Price * MakerFeeRate, 8);
+
+                            // Blend original entry basis if quantity increased, preserve true basis otherwise
+                            decimal blendedOrigBasis = incrementalQty > 0m && activeQty > 0m
+                                ? ((carried.Quantity * origBasis) + (incrementalQty * tick.Price)) / activeQty
+                                : origBasis;
+
+                            openQuantities[tick.Symbol] = activeQty;
+                            originalEntryPrices[tick.Symbol] = blendedOrigBasis;
+                            episodeMarkPrices[tick.Symbol] = markBasis;
+                            realizedPnlUsdt -= deltaFee;
+
+                            initialNotionalUsdt = activeQty * markBasis;
+                            peakEquityUsdt = initialNotionalUsdt + (activeQty * (tick.Price - markBasis)) - deltaFee;
+                            prevEquityUsdt = peakEquityUsdt;
+
+                            if (incrementalQty > 0m)
+                            {
+                                var orderRes = await _executionGateway.SubmitOrderAsync(
+                                    new ExecutionOrderRequest(Guid.NewGuid(), tick.Symbol, "buy", incrementalQty, tick.Price, strat.IsPromotedLive, slot.ReplicaIndex, strat.ModelConfidence, strat.ExpectedEdgeBps, "ENTRY", slot.ProfileKey, isSyntheticTick),
+                                    linkedCts.Token);
+                                if (!orderRes.Accepted)
+                                {
+                                    _logger.LogWarning("[Agent {AgentId}] Carry delta order rejected ({Provider}/{Mode}): {Msg}",
+                                        agentId, orderRes.Provider, orderRes.Mode, orderRes.Message);
+                                }
+                            }
+
+                            moves.Add(new ExecutedMoveRecord(
+                                tick.Symbol,
+                                "CARRY_INHERIT_SLICE",
+                                activeQty,
+                                tick.Price,
+                                deltaFee,
+                                tick.TimestampMs));
+                            // Fall through to section 2 so SL/TP is checked immediately on the adopted tick
+                        }
                     }
                     else
                     {
+                        if (enableSignalEntryGate && !PassesEntrySignalGate(slot.ProfileKey, strat.EntryThreshold, winSnapshot, minEntryRangeBps))
+                        {
+                            continue;
+                        }
+
                         var claim = await _apiClient.ClaimSymbolSliceAsync(
                             new ShareSliceClaimRequest(
                                 agentId,
@@ -247,7 +277,8 @@ public sealed class AgentSwarmHostedService : BackgroundService
                         {
                             decimal entryFee = Math.Round(claim.ReservedQuantity * tick.Price * MakerFeeRate, 8);
                             openQuantities[tick.Symbol] = claim.ReservedQuantity;
-                            entryPrices[tick.Symbol] = tick.Price;
+                            originalEntryPrices[tick.Symbol] = tick.Price;
+                            episodeMarkPrices[tick.Symbol] = tick.Price;
                             realizedPnlUsdt -= entryFee;
 
                             initialNotionalUsdt = claim.ReservedQuantity * tick.Price;
@@ -271,21 +302,26 @@ public sealed class AgentSwarmHostedService : BackgroundService
                                 entryFee,
                                 tick.TimestampMs));
                         }
+                        continue;
                     }
-                    continue;
                 }
 
-                // 2. Mark-to-Market Valuation, Stop-Loss / Take-Profit Check & Online Sharpe Update
+                // 2. Mark-to-Market Valuation, True-Basis Stop-Loss / Take-Profit & Online Sharpe Update
                 if (openQuantities.TryGetValue(tick.Symbol, out decimal heldQty) && heldQty > 0m)
                 {
-                    decimal entryPrice = entryPrices[tick.Symbol];
-                    decimal priceReturnPct = (tick.Price - entryPrice) / entryPrice;
+                    decimal origEntryPrice = originalEntryPrices[tick.Symbol];
+                    decimal markEntryPrice = episodeMarkPrices[tick.Symbol];
+                    decimal priceReturnPct = (tick.Price - origEntryPrice) / origEntryPrice;
 
-                    decimal stopLossPct = -strat.StopLossAtr * BaseAtrPct;
-                    decimal takeProfitPct = strat.StopLossAtr * BaseAtrPct * strat.TakeProfitRr;
+                    decimal effectiveAtrPct = useDynamicIntradayAtr
+                        ? ComputeIntradayAtrPct(winSnapshot, minIntradayAtrPct, maxIntradayAtrPct)
+                        : BaseAtrPct;
+                    decimal effectiveTpRr = Math.Clamp(strat.TakeProfitRr, minTakeProfitRr, maxTakeProfitRr);
+                    decimal stopLossPct = -strat.StopLossAtr * effectiveAtrPct;
+                    decimal takeProfitPct = strat.StopLossAtr * effectiveAtrPct * effectiveTpRr;
 
                     decimal currentPositionValue = heldQty * tick.Price;
-                    decimal currentEquity = initialNotionalUsdt + realizedPnlUsdt + (heldQty * (tick.Price - entryPrice));
+                    decimal currentEquity = initialNotionalUsdt + realizedPnlUsdt + (heldQty * (tick.Price - markEntryPrice));
 
                     if (prevEquityUsdt > 0m)
                     {
@@ -308,15 +344,16 @@ public sealed class AgentSwarmHostedService : BackgroundService
                         if (dd > maxDrawdownPct) maxDrawdownPct = Math.Round(dd, 4);
                     }
 
-                    // Dynamic Stop-Loss or Take-Profit Exit
+                    // Dynamic Stop-Loss or Take-Profit Exit (evaluated against true original entry price)
                     if (priceReturnPct <= stopLossPct || priceReturnPct >= takeProfitPct)
                     {
                         string exitAction = priceReturnPct >= takeProfitPct ? "SELL_TAKE_PROFIT" : "SELL_STOP_LOSS";
                         decimal exitFee = Math.Round(currentPositionValue * (exitAction == "SELL_TAKE_PROFIT" ? MakerFeeRate : TakerFeeRate), 8);
-                        decimal tradeGrossPnl = heldQty * (tick.Price - entryPrice);
+                        decimal episodeDeltaPnl = heldQty * (tick.Price - markEntryPrice);
 
-                        realizedPnlUsdt += tradeGrossPnl - exitFee;
+                        realizedPnlUsdt += episodeDeltaPnl - exitFee;
                         openQuantities[tick.Symbol] = 0m;
+                        _carriedPriceState.TryRemove($"{slot.ProfileKey}:{slot.ReplicaIndex}:{tick.Symbol}", out _);
 
                         var sellRes = await _executionGateway.SubmitOrderAsync(
                             new ExecutionOrderRequest(Guid.NewGuid(), tick.Symbol, "sell", heldQty, tick.Price, strat.IsPromotedLive, slot.ReplicaIndex, strat.ModelConfidence, strat.ExpectedEdgeBps, exitAction == "SELL_TAKE_PROFIT" ? "TAKE_PROFIT" : "STOP_LOSS", slot.ProfileKey, isSyntheticTick),
@@ -344,16 +381,21 @@ public sealed class AgentSwarmHostedService : BackgroundService
             _logger.LogInformation("[Agent {AgentId}] Episode interrupted by Precedence Reset or Time Window.", agentId);
         }
 
-        // Evaluate open positions at episode boundary
+        // Evaluate open positions at episode boundary (exact telescoping delta; preserve true original entry price)
         foreach (var (sym, qty) in openQuantities)
         {
-            if (qty > 0m && latestPrices.TryGetValue(sym, out decimal lastP) && entryPrices.TryGetValue(sym, out decimal entP))
+            if (qty > 0m &&
+                latestPrices.TryGetValue(sym, out decimal lastP) &&
+                episodeMarkPrices.TryGetValue(sym, out decimal markP) &&
+                originalEntryPrices.TryGetValue(sym, out decimal origP))
             {
-                realizedPnlUsdt += qty * (lastP - entP);
+                realizedPnlUsdt += qty * (lastP - markP);
 
                 if (isCarryMode)
                 {
-                    _carriedPositions[$"{slot.ProfileKey}:{sym}"] = new CarriedPositionState(sym, qty, lastP);
+                    string carryKey = $"{slot.ProfileKey}:{slot.ReplicaIndex}:{sym}";
+                    _carriedPositions[carryKey] = new CarriedPositionState(sym, qty, lastP);
+                    _carriedPriceState[carryKey] = (origP, lastP);
                 }
             }
         }
@@ -400,52 +442,108 @@ public sealed class AgentSwarmHostedService : BackgroundService
         }
     }
 
-    public static bool PassesEntrySignalGate(string profileKey, decimal entryThreshold, Queue<decimal> priceWindow)
+    public static decimal ComputeIntradayAtrPct(Queue<decimal> priceWindow, decimal minAtrPct, decimal maxAtrPct)
     {
-        // Need a minimal rolling window to evaluate momentum / mean-reversion instead of blindly buying tick #1
-        if (priceWindow.Count < 4) return false;
+        if (priceWindow.Count < 4) return minAtrPct;
 
         decimal[] arr = priceWindow.ToArray();
-        decimal current = arr[^1];
-        decimal prev = arr[^2];
-        decimal sum = 0m;
         decimal min = decimal.MaxValue;
         decimal max = decimal.MinValue;
+        decimal sum = 0m;
+        decimal sumAbsTickRet = 0m;
+
         for (int i = 0; i < arr.Length; i++)
         {
             sum += arr[i];
             if (arr[i] < min) min = arr[i];
             if (arr[i] > max) max = arr[i];
+            if (i > 0 && arr[i - 1] > 0m)
+            {
+                sumAbsTickRet += Math.Abs(arr[i] - arr[i - 1]) / arr[i - 1];
+            }
         }
 
         decimal avg = sum / arr.Length;
+        if (avg <= 0m) return minAtrPct;
+
+        decimal rangePct = (max - min) / avg;
+        decimal meanTickRet = sumAbsTickRet / (arr.Length - 1);
+        decimal estimated = Math.Max(rangePct, meanTickRet * 6m);
+        return Math.Clamp(estimated, minAtrPct, maxAtrPct);
+    }
+
+    public static bool PassesEntrySignalGate(string profileKey, decimal entryThreshold, Queue<decimal> priceWindow, decimal minRangeBps = 6.0m)
+    {
+        // Require at least 10 ticks on this symbol to distinguish structure from bid-ask noise
+        if (priceWindow.Count < 10) return false;
+
+        decimal[] arr = priceWindow.ToArray();
+        int n = arr.Length;
+        decimal current = arr[^1];
+        decimal prev1 = arr[^2];
+        decimal prev2 = arr[^3];
+
+        decimal sum = 0m;
+        decimal firstHalfSum = 0m;
+        decimal secondHalfSum = 0m;
+        int half = n / 2;
+        decimal min = decimal.MaxValue;
+        decimal max = decimal.MinValue;
+
+        for (int i = 0; i < n; i++)
+        {
+            decimal v = arr[i];
+            sum += v;
+            if (i < half) firstHalfSum += v;
+            else secondHalfSum += v;
+            if (v < min) min = v;
+            if (v > max) max = v;
+        }
+
+        decimal avg = sum / n;
         decimal range = max - min;
         if (avg <= 0m || range <= 0m) return false;
 
-        decimal clampedThresh = Math.Clamp(entryThreshold, 0.20m, 0.95m);
+        // Chop filter: stay flat when rolling range cannot clear stop-loss friction
+        decimal rangeBps = (range / avg) * 10_000m;
+        if (rangeBps < minRangeBps) return false;
+
+        decimal firstHalfAvg = firstHalfSum / half;
+        decimal secondHalfAvg = secondHalfSum / (n - half);
+        decimal posInRange = (current - min) / range; // 0.0 = window low, 1.0 = window high
+        decimal clampedThresh = Math.Clamp(entryThreshold, 0.30m, 0.90m);
         string prof = (profileKey ?? string.Empty).Trim().ToUpperInvariant();
 
+        bool twoTickTurnUp = current > prev1 && prev1 >= prev2;
         decimal signalScore;
+
         if (prof.Contains("MEAN_REVERSION"))
         {
-            // Buy oversold pullbacks below rolling mean that show first uptick reversal
-            decimal discount = Math.Clamp((avg - current) / (avg * 0.0012m), 0m, 1m);
-            decimal bounce = current > prev ? 0.35m : 0.0m;
-            signalScore = Math.Clamp(discount * 0.70m + bounce, 0m, 1m);
+            // Never catch falling knives: require confirmed 2-tick turn up from lower zone of rolling range
+            decimal maxPos = minRangeBps >= 10.0m ? 0.42m : 0.55m;
+            if (!twoTickTurnUp || posInRange > maxPos) return false;
+            if (minRangeBps >= 10.0m && secondHalfAvg < firstHalfAvg * 0.9965m) return false;
+            decimal oversoldScore = 1m - posInRange;
+            decimal recoveryBonus = current < avg ? 0.25m : 0.05m;
+            signalScore = Math.Clamp(oversoldScore * 0.75m + recoveryBonus, 0m, 1m);
         }
         else if (prof.Contains("BREAKOUT"))
         {
-            // Buy upward breakouts near top of rolling window with positive tick velocity
-            decimal posInRange = (current - min) / range;
-            decimal velocity = current > prev && current > avg ? 0.25m : -0.25m;
-            signalScore = Math.Clamp(posInRange * 0.80m + velocity, 0m, 1m);
+            // Sustained 2-tick upward push above rolling mean with constructive window slope
+            bool risingTrend = secondHalfAvg >= firstHalfAvg;
+            if (!twoTickTurnUp || current <= avg) return false;
+            if (minRangeBps >= 10.0m && (!risingTrend || posInRange > 0.92m)) return false;
+            decimal momentumBonus = risingTrend ? 0.30m : 0.05m;
+            signalScore = Math.Clamp(posInRange * 0.75m + momentumBonus, 0m, 1m);
         }
         else
         {
-            // BALANCED_SWING: constructive uptick near or above rolling mean
-            decimal relMean = Math.Clamp(0.5m + ((current - avg) / (avg * 0.0015m)) * 0.5m, 0m, 1m);
-            decimal uptick = current > prev ? 0.25m : -0.20m;
-            signalScore = Math.Clamp(relMean * 0.80m + uptick, 0m, 1m);
+            // BALANCED_SWING: constructive trend slope above rolling mean without chasing top 15% exhaustion
+            bool constructiveTrend = current > prev1 && current > avg && secondHalfAvg > firstHalfAvg;
+            if (!constructiveTrend || posInRange > 0.88m) return false;
+            decimal trendStrength = Math.Clamp(((secondHalfAvg - firstHalfAvg) / avg) * 4000m, 0m, 0.35m);
+            decimal midProximity = 1m - Math.Abs(posInRange - 0.65m);
+            signalScore = Math.Clamp(midProximity * 0.70m + trendStrength, 0m, 1m);
         }
 
         return signalScore >= clampedThresh;

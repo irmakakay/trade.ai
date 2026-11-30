@@ -108,6 +108,10 @@ public sealed class PromotedRoutingExecutionGateway : IOrderExecutionGateway
         {
             await ReleaseReservedPositionAsync(request.Symbol, request.ClientOrderId, ct);
         }
+        else if (res.ExecutedQuantity.HasValue && res.ExecutedQuantity.Value > 0m && res.ExecutedQuantity.Value != liveQty)
+        {
+            await UpdateReservedQuantityAsync(request.Symbol, res.ExecutedQuantity.Value, request.ClientOrderId, ct);
+        }
         return res;
     }
 
@@ -159,6 +163,30 @@ public sealed class PromotedRoutingExecutionGateway : IOrderExecutionGateway
         {
             _logger.LogWarning(ex, "[PromotedRouter] Failed to reserve Postgres live position for {Symbol}; keeping simulated.", symbol);
             return false;
+        }
+    }
+
+    private async Task UpdateReservedQuantityAsync(string symbol, decimal actualQty, Guid orderId, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(_pgConnStr))
+        {
+            _fallbackPositions[symbol] = actualQty;
+            return;
+        }
+        try
+        {
+            await using var conn = new NpgsqlConnection(_pgConnStr);
+            await conn.OpenAsync(ct);
+            const string sql = "UPDATE live_venue_positions SET open_qty = @Qty, updated_at = NOW() WHERE symbol = @Symbol AND last_order_id = @OrderId;";
+            await using var cmd = new NpgsqlCommand(sql, conn);
+            cmd.Parameters.AddWithValue("Qty", actualQty);
+            cmd.Parameters.AddWithValue("Symbol", symbol.ToUpperInvariant());
+            cmd.Parameters.AddWithValue("OrderId", orderId);
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "[PromotedRouter] Failed to reconcile partial fill qty for {Symbol}", symbol);
         }
     }
 

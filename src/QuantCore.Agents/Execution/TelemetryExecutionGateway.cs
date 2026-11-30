@@ -25,14 +25,21 @@ public sealed class TelemetryExecutionGateway : IOrderExecutionGateway
     public async Task<ExecutionOrderResult> SubmitOrderAsync(ExecutionOrderRequest request, CancellationToken ct)
     {
         var result = await _inner.SubmitOrderAsync(request, ct);
+        decimal effectiveFeeUsdt = result.FeeUsdt;
+        if (effectiveFeeUsdt <= 0m && result.Accepted && string.Equals(request.OrderIntent, "STOP_LOSS", StringComparison.OrdinalIgnoreCase))
+        {
+            decimal qtyForFee = result.ExecutedQuantity ?? request.Quantity;
+            effectiveFeeUsdt = Math.Round(Math.Abs(qtyForFee * request.ReferencePrice) * 0.0009m, 6);
+        }
 
-        decimal executedPrice = ExtractExecutedPrice(result, request.ReferencePrice);
+        var enrichedResult = result with { FeeUsdt = effectiveFeeUsdt };
+        decimal executedPrice = ExtractExecutedPrice(enrichedResult, request.ReferencePrice);
         decimal slippageBps = request.ReferencePrice > 0m
             ? Math.Abs(executedPrice - request.ReferencePrice) / request.ReferencePrice * 10_000m
             : 0m;
 
-        await PersistExecutionOutcomeAsync(request, result, executedPrice, slippageBps, ct);
-        return result;
+        await PersistExecutionOutcomeAsync(request, enrichedResult, executedPrice, slippageBps, effectiveFeeUsdt, ct);
+        return enrichedResult;
     }
 
     private static decimal ExtractExecutedPrice(ExecutionOrderResult result, decimal fallbackPrice)
@@ -70,9 +77,12 @@ public sealed class TelemetryExecutionGateway : IOrderExecutionGateway
         ExecutionOrderResult result,
         decimal executedPrice,
         decimal slippageBps,
+        decimal feeUsdt,
         CancellationToken ct)
     {
-        string? connStr = _config.GetConnectionString("DefaultConnection") ?? _config["POSTGRES_CONNECTION_STRING"] ?? _config["POSTGRES_CONNECTION"];
+        string? connStr = _config.GetConnectionString("DefaultConnection")
+            ?? _config["POSTGRES_CONNECTION_STRING"]
+            ?? _config["POSTGRES_CONNECTION"];
         if (string.IsNullOrWhiteSpace(connStr))
             return;
 
@@ -85,11 +95,11 @@ public sealed class TelemetryExecutionGateway : IOrderExecutionGateway
                 INSERT INTO execution_history (
                     client_order_id, provider, execution_mode, symbol, side,
                     requested_qty, reference_price, executed_price, slippage_bps,
-                    accepted, venue_order_id, raw_message
+                    fee_usdt, accepted, venue_order_id, raw_message
                 ) VALUES (
                     @client_order_id, @provider, @execution_mode, @symbol, @side,
                     @requested_qty, @reference_price, @executed_price, @slippage_bps,
-                    @accepted, @venue_order_id, @raw_message
+                    @fee_usdt, @accepted, @venue_order_id, @raw_message
                 );";
 
             await using var cmd = new NpgsqlCommand(sql, conn);
@@ -98,10 +108,11 @@ public sealed class TelemetryExecutionGateway : IOrderExecutionGateway
             cmd.Parameters.AddWithValue("execution_mode", result.Mode);
             cmd.Parameters.AddWithValue("symbol", request.Symbol);
             cmd.Parameters.AddWithValue("side", request.Side);
-            cmd.Parameters.AddWithValue("requested_qty", (result.ExecutedQuantity ?? request.Quantity));
+            cmd.Parameters.AddWithValue("requested_qty", result.ExecutedQuantity ?? request.Quantity);
             cmd.Parameters.AddWithValue("reference_price", request.ReferencePrice);
             cmd.Parameters.AddWithValue("executed_price", executedPrice);
             cmd.Parameters.AddWithValue("slippage_bps", slippageBps);
+            cmd.Parameters.AddWithValue("fee_usdt", feeUsdt);
             cmd.Parameters.AddWithValue("accepted", result.Accepted);
             cmd.Parameters.AddWithValue("venue_order_id", (object?)result.VenueOrderId ?? DBNull.Value);
             cmd.Parameters.AddWithValue("raw_message", result.Message);

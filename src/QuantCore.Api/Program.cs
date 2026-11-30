@@ -101,6 +101,108 @@ app.Map("/api/v1/stream/live", async (HttpContext ctx, MarketStreamGateway strea
 
 app.MapAgentEpisodeEndpoints();
 
+
+app.MapGet("/api/v1/telemetry/fees", async (IConfiguration cfg, CancellationToken ct) =>
+{
+    string? connStr = cfg.GetConnectionString("DefaultConnection")
+        ?? cfg["POSTGRES_CONNECTION_STRING"]
+        ?? cfg["POSTGRES_CONNECTION"]
+        ?? Environment.GetEnvironmentVariable("POSTGRES_CONNECTION_STRING")
+        ?? Environment.GetEnvironmentVariable("POSTGRES_CONNECTION");
+
+    if (string.IsNullOrWhiteSpace(connStr))
+    {
+        return Results.Ok(new
+        {
+            total_fees_usdt = 0m,
+            live_fees_usdt = 0m,
+            dry_run_fees_usdt = 0m,
+            simulated_fees_usdt = 0m,
+            live_orders = 0,
+            dry_run_orders = 0,
+            simulated_orders = 0,
+            open_live_positions = 0,
+            pinned_checkpoints = 0
+        });
+    }
+
+    decimal liveFees = 0m, dryRunFees = 0m, simFees = 0m;
+    long liveOrders = 0, dryRunOrders = 0, simOrders = 0;
+    long openLivePositions = 0, pinnedCheckpoints = 0;
+
+    try
+    {
+        await using var conn = new Npgsql.NpgsqlConnection(connStr);
+        await conn.OpenAsync(ct);
+
+        const string execCheckSql = "SELECT to_regclass('public.execution_history') IS NOT NULL;";
+        await using var chkCmd = new Npgsql.NpgsqlCommand(execCheckSql, conn);
+        bool hasExecHistory = Convert.ToBoolean(await chkCmd.ExecuteScalarAsync(ct));
+
+        if (hasExecHistory)
+        {
+            const string aggSql = @"
+                SELECT
+                    COALESCE(SUM(CASE WHEN accepted AND UPPER(execution_mode) = 'LIVE' THEN COALESCE(fee_usdt, 0) ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN accepted AND UPPER(execution_mode) = 'DRY_RUN' THEN COALESCE(fee_usdt, 0) ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN accepted AND UPPER(execution_mode) = 'SIMULATED' THEN COALESCE(fee_usdt, 0) ELSE 0 END), 0),
+                    COUNT(*) FILTER (WHERE accepted AND UPPER(execution_mode) = 'LIVE'),
+                    COUNT(*) FILTER (WHERE accepted AND UPPER(execution_mode) = 'DRY_RUN'),
+                    COUNT(*) FILTER (WHERE accepted AND UPPER(execution_mode) = 'SIMULATED')
+                FROM execution_history;";
+
+            await using var aggCmd = new Npgsql.NpgsqlCommand(aggSql, conn);
+            await using var rdr = await aggCmd.ExecuteReaderAsync(ct);
+            if (await rdr.ReadAsync(ct))
+            {
+                liveFees = rdr.GetDecimal(0);
+                dryRunFees = rdr.GetDecimal(1);
+                simFees = rdr.GetDecimal(2);
+                liveOrders = rdr.GetInt64(3);
+                dryRunOrders = rdr.GetInt64(4);
+                simOrders = rdr.GetInt64(5);
+            }
+        }
+
+        const string posSql = @"
+            SELECT CASE WHEN to_regclass('public.live_venue_positions') IS NOT NULL
+                        THEN (SELECT COUNT(*) FROM live_venue_positions)
+                        ELSE 0 END;";
+        await using (var pCmd = new Npgsql.NpgsqlCommand(posSql, conn))
+        {
+            openLivePositions = Convert.ToInt64(await pCmd.ExecuteScalarAsync(ct));
+        }
+
+        const string pinSql = @"
+            SELECT CASE WHEN EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_name = 'nn_model_checkpoints' AND column_name = 'is_pinned'
+            ) THEN (SELECT COUNT(*) FROM nn_model_checkpoints WHERE is_pinned = TRUE)
+              ELSE 0 END;";
+        await using (var pinCmd = new Npgsql.NpgsqlCommand(pinSql, conn))
+        {
+            pinnedCheckpoints = Convert.ToInt64(await pinCmd.ExecuteScalarAsync(ct));
+        }
+    }
+    catch
+    {
+        // Graceful fallback
+    }
+
+    return Results.Ok(new
+    {
+        total_fees_usdt = Math.Round(liveFees + dryRunFees + simFees, 4),
+        live_fees_usdt = Math.Round(liveFees, 4),
+        dry_run_fees_usdt = Math.Round(dryRunFees, 4),
+        simulated_fees_usdt = Math.Round(simFees, 4),
+        live_orders = liveOrders,
+        dry_run_orders = dryRunOrders,
+        simulated_orders = simOrders,
+        open_live_positions = openLivePositions,
+        pinned_checkpoints = pinnedCheckpoints
+    });
+});
+
 app.Run();
 
 internal static class RequestExtensions
