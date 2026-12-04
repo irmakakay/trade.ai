@@ -1,0 +1,1516 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="/Users/irmcdaddy/workspace/trade.ai/quant-core"
+cd "$REPO_ROOT"
+
+export REPO_ROOT
+export DOCKER_BUILDKIT=1
+export BUILDKIT_PROGRESS=plain
+export COMPOSE_DOCKER_CLI_BUILD=1
+
+GREEN='\033[0;32m'
+CYAN='\033[0;36m'
+YELLOW='\033[1;33m'
+RED='\033[0;31m'
+NC='\033[0m'
+
+step() { echo -e "\n${CYAN}━━━ [$(date +%H:%M:%S)] $1 ━━━${NC}"; }
+ok()   { echo -e "${GREEN}[OK]${NC} $1"; }
+warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
+fail() { echo -e "${RED}[FAIL]${NC} $1" >&2; exit 1; }
+
+dc() {
+  docker compose --project-directory "$REPO_ROOT" -f "$REPO_ROOT/docker-compose.yml" "$@"
+}
+
+# ---------------------------------------------------------------------------
+step "1/9 Tearing Down Containers & Volumes + Archiving Legacy Checkpoints"
+# ---------------------------------------------------------------------------
+dc --profile agents down -v --remove-orphans
+
+if [[ -d "$REPO_ROOT/backups/nn_checkpoints" ]] && [[ -n "$(ls -A "$REPO_ROOT/backups/nn_checkpoints" 2>/dev/null)" ]]; then
+  ARCHIVE_DIR="$REPO_ROOT/backups/nn_checkpoints_archive_$(date +%Y%m%d_%H%M%S)"
+  mkdir -p "$ARCHIVE_DIR"
+  mv "$REPO_ROOT/backups/nn_checkpoints/"* "$ARCHIVE_DIR/" || true
+  ok "Archived legacy checkpoints to $ARCHIVE_DIR"
+fi
+mkdir -p "$REPO_ROOT/backups/nn_checkpoints"
+
+# ---------------------------------------------------------------------------
+step "2/9 Writing SwingRegimeEngine.cs (1h/4h Causal Regime + Binance Toxicity Guard)"
+# ---------------------------------------------------------------------------
+cat << 'CSHARP' > "$REPO_ROOT/src/QuantCore.Agents/Services/SwingRegimeEngine.cs"
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Text.Json;
+
+namespace QuantCore.Agents.Services;
+
+public sealed record HourlyBar(long OpenTimeMs, decimal Open, decimal High, decimal Low, decimal Close, decimal Volume);
+
+public sealed record SwingSnapshot(
+    bool IsReady,
+    bool Bull4h,
+    bool Bear4h,
+    decimal Atr14,
+    decimal AtrPct,
+    decimal Rsi14,
+    decimal PrevRsi14,
+    decimal Ema20_1h,
+    decimal High20_1h,
+    decimal PrevClose
+);
+
+public sealed class SwingRegimeEngine
+{
+    private static readonly HttpClient Http = new()
+    {
+        Timeout = TimeSpan.FromSeconds(6)
+    };
+
+    private static readonly string[] BinanceHosts =
+    {
+        "https://data-api.binance.vision",
+        "https://api.binance.com"
+    };
+
+    private readonly ConcurrentDictionary<string, (DateTimeOffset FetchedUtc, List<HourlyBar> Bars)> _cache =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    static SwingRegimeEngine()
+    {
+        Http.DefaultRequestHeaders.UserAgent.ParseAdd("quant-core-swing/2.0");
+    }
+
+    public async Task EnsureWarmAsync(string symbol, CancellationToken ct)
+    {
+        if (_cache.TryGetValue(symbol, out var existing) &&
+            existing.Bars.Count >= 220 &&
+            (DateTimeOffset.UtcNow - existing.FetchedUtc) < TimeSpan.FromMinutes(10))
+        {
+            return;
+        }
+
+        string sym = symbol.Trim().ToUpperInvariant();
+        foreach (string host in BinanceHosts)
+        {
+            try
+            {
+                string url = $"{host}/api/v3/klines?symbol={sym}&interval=1h&limit=300";
+                using var resp = await Http.GetAsync(url, ct);
+                if (!resp.IsSuccessStatusCode) continue;
+
+                string json = await resp.Content.ReadAsStringAsync(ct);
+                using var doc = JsonDocument.Parse(json);
+                if (doc.RootElement.ValueKind != JsonValueKind.Array) continue;
+
+                var bars = new List<HourlyBar>(300);
+                foreach (var item in doc.RootElement.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Array || item.GetArrayLength() < 6) continue;
+                    long openMs = item[0].GetInt64();
+                    decimal o = ParseDec(item[1]);
+                    decimal h = ParseDec(item[2]);
+                    decimal l = ParseDec(item[3]);
+                    decimal c = ParseDec(item[4]);
+                    decimal v = ParseDec(item[5]);
+                    if (c > 0m) bars.Add(new HourlyBar(openMs, o, h, l, c, v));
+                }
+
+                if (bars.Count >= 220)
+                {
+                    _cache[sym] = (DateTimeOffset.UtcNow, bars);
+                    return;
+                }
+            }
+            catch
+            {
+                // Try fallback host
+            }
+        }
+    }
+
+    public SwingSnapshot ComputeSnapshot(string symbol)
+    {
+        if (!_cache.TryGetValue(symbol, out var entry) || entry.Bars.Count < 220)
+        {
+            return new SwingSnapshot(false, false, false, 0m, 0.006m, 50m, 50m, 0m, 0m, 0m);
+        }
+
+        // Use strictly completed 1h bars (exclude the still-forming final bar)
+        var bars = entry.Bars;
+        int n = bars.Count - 1;
+        if (n < 210)
+        {
+            return new SwingSnapshot(false, false, false, 0m, 0.006m, 50m, 50m, 0m, 0m, 0m);
+        }
+
+        var closes = new decimal[n];
+        var highs = new decimal[n];
+        var lows = new decimal[n];
+        var tr = new decimal[n];
+
+        for (int i = 0; i < n; i++)
+        {
+            closes[i] = bars[i].Close;
+            highs[i] = bars[i].High;
+            lows[i] = bars[i].Low;
+            if (i == 0)
+            {
+                tr[i] = highs[i] - lows[i];
+            }
+            else
+            {
+                decimal hl = highs[i] - lows[i];
+                decimal hc = Math.Abs(highs[i] - closes[i - 1]);
+                decimal lc = Math.Abs(lows[i] - closes[i - 1]);
+                tr[i] = Math.Max(hl, Math.Max(hc, lc));
+            }
+        }
+
+        decimal[] atr14Arr = Ema(tr, 14);
+        decimal[] ema20Arr = Ema(closes, 20);
+
+        var gains = new decimal[n];
+        var losses = new decimal[n];
+        for (int i = 1; i < n; i++)
+        {
+            decimal d = closes[i] - closes[i - 1];
+            if (d > 0m) gains[i] = d;
+            else losses[i] = -d;
+        }
+        decimal[] avgGain = Ema(gains, 14);
+        decimal[] avgLoss = Ema(losses, 14);
+
+        decimal ComputeRsi(int idx)
+        {
+            decimal g = avgGain[idx];
+            decimal l = Math.Max(avgLoss[idx], 0.0000000001m);
+            decimal rs = g / l;
+            return 100m - (100m / (1m + rs));
+        }
+
+        // Completed 4h closes
+        var closed4h = new List<decimal>(n / 4 + 2);
+        long prevBucket = bars[0].OpenTimeMs / (4L * 3600_000L);
+        for (int i = 1; i < n; i++)
+        {
+            long bucket = bars[i].OpenTimeMs / (4L * 3600_000L);
+            if (bucket != prevBucket)
+            {
+                closed4h.Add(closes[i - 1]);
+                prevBucket = bucket;
+            }
+        }
+
+        if (closed4h.Count < 51)
+        {
+            return new SwingSnapshot(false, false, false, 0m, 0.006m, 50m, 50m, 0m, 0m, 0m);
+        }
+
+        decimal[] c4 = closed4h.ToArray();
+        decimal ema20_4h = Ema(c4, 20)[^1];
+        decimal ema50_4h = Ema(c4, 50)[^1];
+
+        int last = n - 1;
+        decimal lastClose = closes[last];
+        decimal prevClose = closes[last - 1];
+        decimal atr14 = atr14Arr[last];
+        decimal atrPct = lastClose > 0m ? atr14 / lastClose : 0.006m;
+        decimal rsi14 = ComputeRsi(last);
+        decimal prevRsi14 = ComputeRsi(last - 1);
+
+        decimal high20 = 0m;
+        for (int i = Math.Max(0, last - 20); i < last; i++)
+        {
+            if (highs[i] > high20) high20 = highs[i];
+        }
+
+        bool bull4h = lastClose > ema50_4h && ema20_4h > ema50_4h;
+        bool bear4h = lastClose < ema50_4h && ema20_4h < ema50_4h;
+
+        return new SwingSnapshot(true, bull4h, bear4h, atr14, atrPct, rsi14, prevRsi14, ema20Arr[last], high20, prevClose);
+    }
+
+    public decimal GetHourlyAtrPct(string symbol, decimal minAtrPct, decimal maxAtrPct)
+    {
+        var snap = ComputeSnapshot(symbol);
+        if (!snap.IsReady || snap.AtrPct <= 0m) return minAtrPct;
+        return Math.Clamp(snap.AtrPct, minAtrPct, maxAtrPct);
+    }
+
+    public bool PassesSwingEntry(string profileKey, string symbol, decimal currentPrice, decimal minHourlyAtrPct = 0.0035m)
+    {
+        var s = ComputeSnapshot(symbol);
+        if (!s.IsReady || s.AtrPct < minHourlyAtrPct || currentPrice <= 0m)
+        {
+            return false;
+        }
+
+        string prof = (profileKey ?? string.Empty).Trim().ToUpperInvariant();
+        bool rsiTurnUp = s.Rsi14 > s.PrevRsi14 && currentPrice > s.PrevClose;
+
+        if (prof.Contains("MEAN_REVERSION"))
+        {
+            // Pullback in 4h bull regime OR deep oversold capitulation bounce
+            if (s.Bull4h && s.PrevRsi14 < 44m && rsiTurnUp) return true;
+            if (!s.Bull4h && s.PrevRsi14 < 27m && rsiTurnUp) return true;
+            return false;
+        }
+
+        if (prof.Contains("BREAKOUT"))
+        {
+            // Strictly require 4h bull regime; sit in cash during 4h downtrends
+            return s.Bull4h && currentPrice > s.High20_1h && s.Rsi14 < 72m;
+        }
+
+        // BALANCED_SWING: constructive 4h bull continuation above 1h EMA-20
+        return s.Bull4h && currentPrice > s.Ema20_1h && s.Rsi14 >= 40m && s.Rsi14 <= 66m && currentPrice > s.PrevClose;
+    }
+
+    /// <summary>
+    /// Binance lead-lag toxicity filter: prevents placing a passive post_only bid on Revolut X
+    /// while Binance's last 5 ticks are actively selling off (adverse selection).
+    /// </summary>
+    public static bool PassesBinanceToxicityGuard(Queue<decimal> recentTicks, decimal maxDropBps = 4.0m)
+    {
+        if (recentTicks.Count < 4) return true;
+        decimal[] arr = recentTicks.ToArray();
+        int n = arr.Length;
+        decimal curr = arr[n - 1];
+        decimal prev1 = arr[n - 2];
+        decimal prev2 = arr[n - 3];
+
+        // Block consecutive downward tick dump
+        if (curr < prev1 && prev1 < prev2) return false;
+
+        int lookback = Math.Min(6, n);
+        decimal localHigh = 0m;
+        for (int i = n - lookback; i < n; i++)
+        {
+            if (arr[i] > localHigh) localHigh = arr[i];
+        }
+        if (localHigh <= 0m) return true;
+
+        decimal dropBps = ((localHigh - curr) / localHigh) * 10_000m;
+        return dropBps <= maxDropBps;
+    }
+
+    private static decimal[] Ema(decimal[] values, int period)
+    {
+        var result = new decimal[values.Length];
+        if (values.Length < period) return result;
+
+        decimal sum = 0m;
+        for (int i = 0; i < period; i++) sum += values[i];
+        decimal ema = sum / period;
+        result[period - 1] = ema;
+
+        decimal alpha = 2m / (period + 1m);
+        for (int i = period; i < values.Length; i++)
+        {
+            ema = alpha * values[i] + (1m - alpha) * ema;
+            result[i] = ema;
+        }
+        return result;
+    }
+
+    private static decimal ParseDec(JsonElement el)
+    {
+        if (el.ValueKind == JsonValueKind.Number && el.TryGetDecimal(out decimal d)) return d;
+        if (el.ValueKind == JsonValueKind.String &&
+            decimal.TryParse(el.GetString(), NumberStyles.Any, CultureInfo.InvariantCulture, out decimal s))
+            return s;
+        return 0m;
+    }
+}
+CSHARP
+ok "Created SwingRegimeEngine.cs"
+
+# ---------------------------------------------------------------------------
+step "3/9 Updating AgentSwarmHostedService.cs & PromotedRoutingExecutionGateway.cs"
+# ---------------------------------------------------------------------------
+python3 - << 'PYEOF'
+import os
+from pathlib import Path
+
+repo = Path(os.environ["REPO_ROOT"]).resolve()
+
+# --- A. Patch PromotedRoutingExecutionGateway.cs for atomic REVX_MAX_CONCURRENT_POSITIONS ---
+router_path = repo / "src/QuantCore.Agents/Execution/PromotedRoutingExecutionGateway.cs"
+router_src = router_path.read_text(encoding="utf-8")
+
+if "REVX_MAX_CONCURRENT_POSITIONS" not in router_src:
+    old_reserve = """    private async Task<bool> TryReserveNewLivePositionAsync(string symbol, decimal qty, decimal price, Guid orderId, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(_pgConnStr))
+        {
+            return _fallbackPositions.TryAdd(symbol, qty);
+        }
+
+        try
+        {
+            await using var conn = new NpgsqlConnection(_pgConnStr);
+            await conn.OpenAsync(ct);
+            await EnsureSchemaAsync(conn, ct);
+
+            const string sql = @"
+                INSERT INTO live_venue_positions (symbol, provider, open_qty, avg_entry_price, last_order_id, updated_at)
+                VALUES (@Symbol, @Provider, @Qty, @Price, @OrderId, NOW())
+                ON CONFLICT (symbol) DO NOTHING;";
+            await using var cmd = new NpgsqlCommand(sql, conn);
+            cmd.Parameters.AddWithValue("Symbol", symbol.ToUpperInvariant());
+            cmd.Parameters.AddWithValue("Provider", _liveGateway.ProviderName);
+            cmd.Parameters.AddWithValue("Qty", qty);
+            cmd.Parameters.AddWithValue("Price", price);
+            cmd.Parameters.AddWithValue("OrderId", orderId);
+
+            int inserted = await cmd.ExecuteNonQueryAsync(ct);
+            return inserted == 1;
+        }"""
+
+    new_reserve = """    private async Task<bool> TryReserveNewLivePositionAsync(string symbol, decimal qty, decimal price, Guid orderId, CancellationToken ct)
+    {
+        int maxConcurrent = Math.Max(1, _config.GetValue<int>("REVX_MAX_CONCURRENT_POSITIONS", 3));
+
+        if (string.IsNullOrWhiteSpace(_pgConnStr))
+        {
+            if (_fallbackPositions.Count >= maxConcurrent) return false;
+            return _fallbackPositions.TryAdd(symbol, qty);
+        }
+
+        try
+        {
+            await using var conn = new NpgsqlConnection(_pgConnStr);
+            await conn.OpenAsync(ct);
+            await EnsureSchemaAsync(conn, ct);
+
+            await using var tx = await conn.BeginTransactionAsync(ct);
+            await using (var lockCmd = new NpgsqlCommand("SELECT pg_advisory_xact_lock(98421001);", conn, tx))
+            {
+                await lockCmd.ExecuteNonQueryAsync(ct);
+            }
+
+            await using (var cntCmd = new NpgsqlCommand("SELECT COUNT(*) FROM live_venue_positions;", conn, tx))
+            {
+                long openCount = Convert.ToInt64(await cntCmd.ExecuteScalarAsync(ct));
+                if (openCount >= maxConcurrent)
+                {
+                    await tx.RollbackAsync(ct);
+                    return false;
+                }
+            }
+
+            const string sql = @"
+                INSERT INTO live_venue_positions (symbol, provider, open_qty, avg_entry_price, last_order_id, updated_at)
+                VALUES (@Symbol, @Provider, @Qty, @Price, @OrderId, NOW())
+                ON CONFLICT (symbol) DO NOTHING;";
+            await using var cmd = new NpgsqlCommand(sql, conn, tx);
+            cmd.Parameters.AddWithValue("Symbol", symbol.ToUpperInvariant());
+            cmd.Parameters.AddWithValue("Provider", _liveGateway.ProviderName);
+            cmd.Parameters.AddWithValue("Qty", qty);
+            cmd.Parameters.AddWithValue("Price", price);
+            cmd.Parameters.AddWithValue("OrderId", orderId);
+
+            int inserted = await cmd.ExecuteNonQueryAsync(ct);
+            await tx.CommitAsync(ct);
+            return inserted == 1;
+        }"""
+
+    assert old_reserve in router_src, "Could not locate TryReserveNewLivePositionAsync in PromotedRoutingExecutionGateway.cs"
+    router_path.write_text(router_src.replace(old_reserve, new_reserve, 1), encoding="utf-8")
+    print("[OK] Patched PromotedRoutingExecutionGateway.cs with atomic REVX_MAX_CONCURRENT_POSITIONS")
+else:
+    print("[OK] PromotedRoutingExecutionGateway.cs already patched")
+
+# --- B. Patch AgentSwarmHostedService.cs with SwingRegimeEngine, Toxicity Guard, 24h Time Stop & Pure Realized PnL ---
+agent_path = repo / "src/QuantCore.Agents/Services/AgentSwarmHostedService.cs"
+src = agent_path.read_text(encoding="utf-8")
+
+if "_swingEngine" not in src:
+    old_fields = """    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (decimal OriginalEntryPrice, decimal LastMarkPrice)> _carriedPriceState = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Queue<decimal>> _sharedPriceWindows = new(StringComparer.OrdinalIgnoreCase);"""
+
+    new_fields = """    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (decimal OriginalEntryPrice, decimal LastMarkPrice, DateTimeOffset EntryUtc, decimal EntryFeeUsdt)> _carriedPriceState = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Queue<decimal>> _sharedPriceWindows = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SwingRegimeEngine _swingEngine = new();"""
+
+    assert old_fields in src, "Could not locate _carriedPriceState fields in AgentSwarmHostedService.cs"
+    src = src.replace(old_fields, new_fields, 1)
+
+    old_cfg = """        decimal minTakeProfitRr = _config.GetValue<decimal>("MIN_TAKE_PROFIT_RR", 1.20m);
+        decimal maxTakeProfitRr = _config.GetValue<decimal>("MAX_TAKE_PROFIT_RR", 2.20m);
+
+        var openQuantities = new Dictionary<string, decimal>();
+        var originalEntryPrices = new Dictionary<string, decimal>();
+        var episodeMarkPrices = new Dictionary<string, decimal>();
+        var latestPrices = new Dictionary<string, decimal>();
+        var moves = new List<ExecutedMoveRecord>();"""
+
+    new_cfg = """        decimal minTakeProfitRr = _config.GetValue<decimal>("MIN_TAKE_PROFIT_RR", 1.20m);
+        decimal maxTakeProfitRr = _config.GetValue<decimal>("MAX_TAKE_PROFIT_RR", 2.20m);
+        bool enableSwingMode = _config.GetValue<bool>("ENABLE_SWING_MODE", false);
+        bool enableToxicityGuard = _config.GetValue<bool>("ENABLE_TOXICITY_GUARD", false);
+        decimal toxicityDropBps = _config.GetValue<decimal>("TOXICITY_DROP_BPS", 4.0m);
+        double maxHoldHours = _config.GetValue<double>("MAX_HOLD_HOURS", 24.0);
+
+        if (enableSwingMode)
+        {
+            foreach (var cSym in candidateSymbols)
+            {
+                await _swingEngine.EnsureWarmAsync(cSym, stoppingToken);
+            }
+        }
+
+        var openQuantities = new Dictionary<string, decimal>();
+        var originalEntryPrices = new Dictionary<string, decimal>();
+        var episodeMarkPrices = new Dictionary<string, decimal>();
+        var entryTimestamps = new Dictionary<string, DateTimeOffset>();
+        var entryFeesPaid = new Dictionary<string, decimal>();
+        var latestPrices = new Dictionary<string, decimal>();
+        var moves = new List<ExecutedMoveRecord>();"""
+
+    assert old_cfg in src, "Could not locate swing config insertion point"
+    src = src.replace(old_cfg, new_cfg, 1)
+
+    old_carry_unpack = """                            _carriedPriceState.TryRemove(pendingCarryKey, out var priceState);
+                            decimal markBasis = priceState.LastMarkPrice > 0m ? priceState.LastMarkPrice : tick.Price;
+                            decimal origBasis = priceState.OriginalEntryPrice > 0m ? priceState.OriginalEntryPrice : markBasis;"""
+
+    new_carry_unpack = """                            _carriedPriceState.TryRemove(pendingCarryKey, out var priceState);
+                            decimal markBasis = priceState.LastMarkPrice > 0m ? priceState.LastMarkPrice : tick.Price;
+                            decimal origBasis = priceState.OriginalEntryPrice > 0m ? priceState.OriginalEntryPrice : markBasis;
+                            DateTimeOffset origEntryUtc = priceState.EntryUtc == default ? DateTimeOffset.UtcNow : priceState.EntryUtc;
+                            decimal prevEntryFee = priceState.EntryFeeUsdt;"""
+
+    assert old_carry_unpack in src, "Could not locate carry unpack block"
+    src = src.replace(old_carry_unpack, new_carry_unpack, 1)
+
+    old_carry_assign = """                            openQuantities[tick.Symbol] = activeQty;
+                            originalEntryPrices[tick.Symbol] = blendedOrigBasis;
+                            episodeMarkPrices[tick.Symbol] = markBasis;
+                            realizedPnlUsdt -= deltaFee;"""
+
+    new_carry_assign = """                            openQuantities[tick.Symbol] = activeQty;
+                            originalEntryPrices[tick.Symbol] = blendedOrigBasis;
+                            episodeMarkPrices[tick.Symbol] = markBasis;
+                            entryTimestamps[tick.Symbol] = origEntryUtc;
+                            entryFeesPaid[tick.Symbol] = prevEntryFee + deltaFee;
+                            if (!enableSwingMode) realizedPnlUsdt -= deltaFee;"""
+
+    assert old_carry_assign in src, "Could not locate carry assign block"
+    src = src.replace(old_carry_assign, new_carry_assign, 1)
+
+    old_entry_gate = """                        if (enableSignalEntryGate && !PassesEntrySignalGate(slot.ProfileKey, strat.EntryThreshold, winSnapshot, minEntryRangeBps))
+                        {
+                            continue;
+                        }"""
+
+    new_entry_gate = """                        if (enableSwingMode)
+                        {
+                            await _swingEngine.EnsureWarmAsync(tick.Symbol, linkedCts.Token);
+                            if (!_swingEngine.PassesSwingEntry(slot.ProfileKey, tick.Symbol, tick.Price))
+                            {
+                                continue;
+                            }
+                        }
+                        else if (enableSignalEntryGate && !PassesEntrySignalGate(slot.ProfileKey, strat.EntryThreshold, winSnapshot, minEntryRangeBps))
+                        {
+                            continue;
+                        }
+
+                        if (enableToxicityGuard && !SwingRegimeEngine.PassesBinanceToxicityGuard(winSnapshot, toxicityDropBps))
+                        {
+                            continue;
+                        }"""
+
+    assert old_entry_gate in src, "Could not locate entry gate block"
+    src = src.replace(old_entry_gate, new_entry_gate, 1)
+
+    old_new_entry = """                            openQuantities[tick.Symbol] = claim.ReservedQuantity;
+                            originalEntryPrices[tick.Symbol] = tick.Price;
+                            episodeMarkPrices[tick.Symbol] = tick.Price;
+                            realizedPnlUsdt -= entryFee;"""
+
+    new_new_entry = """                            openQuantities[tick.Symbol] = claim.ReservedQuantity;
+                            originalEntryPrices[tick.Symbol] = tick.Price;
+                            episodeMarkPrices[tick.Symbol] = tick.Price;
+                            entryTimestamps[tick.Symbol] = DateTimeOffset.UtcNow;
+                            entryFeesPaid[tick.Symbol] = entryFee;
+                            if (!enableSwingMode) realizedPnlUsdt -= entryFee;"""
+
+    assert old_new_entry in src, "Could not locate new entry block"
+    src = src.replace(old_new_entry, new_new_entry, 1)
+
+    old_exit_eval = """                    decimal effectiveAtrPct = useDynamicIntradayAtr
+                        ? ComputeIntradayAtrPct(winSnapshot, minIntradayAtrPct, maxIntradayAtrPct)
+                        : BaseAtrPct;
+                    decimal effectiveTpRr = Math.Clamp(strat.TakeProfitRr, minTakeProfitRr, maxTakeProfitRr);
+                    decimal stopLossPct = -strat.StopLossAtr * effectiveAtrPct;
+                    decimal takeProfitPct = strat.StopLossAtr * effectiveAtrPct * effectiveTpRr;"""
+
+    new_exit_eval = """                    decimal effectiveAtrPct = enableSwingMode
+                        ? _swingEngine.GetHourlyAtrPct(tick.Symbol, minIntradayAtrPct, maxIntradayAtrPct)
+                        : (useDynamicIntradayAtr
+                            ? ComputeIntradayAtrPct(winSnapshot, minIntradayAtrPct, maxIntradayAtrPct)
+                            : BaseAtrPct);
+                    decimal effectiveSlAtr = enableSwingMode ? Math.Clamp(strat.StopLossAtr, 1.25m, 1.85m) : strat.StopLossAtr;
+                    decimal effectiveTpRr = Math.Clamp(strat.TakeProfitRr, minTakeProfitRr, maxTakeProfitRr);
+                    decimal stopLossPct = -effectiveSlAtr * effectiveAtrPct;
+                    decimal takeProfitPct = effectiveSlAtr * effectiveAtrPct * effectiveTpRr;"""
+
+    assert old_exit_eval in src, "Could not locate exit ATR evaluation block"
+    src = src.replace(old_exit_eval, new_exit_eval, 1)
+
+    old_exit_trigger = """                    // Dynamic Stop-Loss or Take-Profit Exit (evaluated against true original entry price)
+                    if (priceReturnPct <= stopLossPct || priceReturnPct >= takeProfitPct)
+                    {
+                        string exitAction = priceReturnPct >= takeProfitPct ? "SELL_TAKE_PROFIT" : "SELL_STOP_LOSS";
+                        decimal exitFee = Math.Round(currentPositionValue * (exitAction == "SELL_TAKE_PROFIT" ? MakerFeeRate : TakerFeeRate), 8);
+                        decimal episodeDeltaPnl = heldQty * (tick.Price - markEntryPrice);
+
+                        realizedPnlUsdt += episodeDeltaPnl - exitFee;
+                        openQuantities[tick.Symbol] = 0m;
+                        _carriedPriceState.TryRemove($"{slot.ProfileKey}:{slot.ReplicaIndex}:{tick.Symbol}", out _);
+
+                        var sellRes = await _executionGateway.SubmitOrderAsync(
+                            new ExecutionOrderRequest(Guid.NewGuid(), tick.Symbol, "sell", heldQty, tick.Price, strat.IsPromotedLive, slot.ReplicaIndex, strat.ModelConfidence, strat.ExpectedEdgeBps, exitAction == "SELL_TAKE_PROFIT" ? "TAKE_PROFIT" : "STOP_LOSS", slot.ProfileKey, isSyntheticTick),
+                            linkedCts.Token);"""
+
+    new_exit_trigger = """                    bool timeStopHit = enableSwingMode &&
+                        entryTimestamps.TryGetValue(tick.Symbol, out var openUtc) &&
+                        (DateTimeOffset.UtcNow - openUtc).TotalHours >= maxHoldHours;
+
+                    // Dynamic Stop-Loss, Take-Profit, or 24h Time-Stop Exit (against true original entry price)
+                    if (priceReturnPct <= stopLossPct || priceReturnPct >= takeProfitPct || timeStopHit)
+                    {
+                        string exitAction = priceReturnPct >= takeProfitPct
+                            ? "SELL_TAKE_PROFIT"
+                            : (timeStopHit ? "SELL_TIME_STOP" : "SELL_STOP_LOSS");
+                        bool useMakerExit = exitAction == "SELL_TAKE_PROFIT" || (timeStopHit && priceReturnPct > 0m);
+                        decimal exitFee = Math.Round(currentPositionValue * (useMakerExit ? MakerFeeRate : TakerFeeRate), 8);
+
+                        if (enableSwingMode)
+                        {
+                            // Pure round-trip realized PnL (zero unrealized carry noise)
+                            decimal totalEntryFee = entryFeesPaid.GetValueOrDefault(tick.Symbol, 0m);
+                            realizedPnlUsdt += heldQty * (tick.Price - origEntryPrice) - totalEntryFee - exitFee;
+                        }
+                        else
+                        {
+                            decimal episodeDeltaPnl = heldQty * (tick.Price - markEntryPrice);
+                            realizedPnlUsdt += episodeDeltaPnl - exitFee;
+                        }
+
+                        openQuantities[tick.Symbol] = 0m;
+                        _carriedPriceState.TryRemove($"{slot.ProfileKey}:{slot.ReplicaIndex}:{tick.Symbol}", out _);
+
+                        var sellRes = await _executionGateway.SubmitOrderAsync(
+                            new ExecutionOrderRequest(Guid.NewGuid(), tick.Symbol, "sell", heldQty, tick.Price, strat.IsPromotedLive, slot.ReplicaIndex, strat.ModelConfidence, strat.ExpectedEdgeBps, useMakerExit ? "TAKE_PROFIT" : "STOP_LOSS", slot.ProfileKey, isSyntheticTick),
+                            linkedCts.Token);"""
+
+    assert old_exit_trigger in src, "Could not locate exit trigger block"
+    src = src.replace(old_exit_trigger, new_exit_trigger, 1)
+
+    old_boundary = """                realizedPnlUsdt += qty * (lastP - markP);
+
+                if (isCarryMode)
+                {
+                    string carryKey = $"{slot.ProfileKey}:{slot.ReplicaIndex}:{sym}";
+                    _carriedPositions[carryKey] = new CarriedPositionState(sym, qty, lastP);
+                    _carriedPriceState[carryKey] = (origP, lastP);
+                }"""
+
+    new_boundary = """                if (!enableSwingMode)
+                {
+                    realizedPnlUsdt += qty * (lastP - markP);
+                }
+
+                if (isCarryMode)
+                {
+                    string carryKey = $"{slot.ProfileKey}:{slot.ReplicaIndex}:{sym}";
+                    var openUtc = entryTimestamps.TryGetValue(sym, out var tsVal) ? tsVal : DateTimeOffset.UtcNow;
+                    var feePaid = entryFeesPaid.GetValueOrDefault(sym, 0m);
+                    _carriedPositions[carryKey] = new CarriedPositionState(sym, qty, lastP);
+                    _carriedPriceState[carryKey] = (origP, lastP, openUtc, feePaid);
+                }"""
+
+    assert old_boundary in src, "Could not locate episode boundary carry block"
+    src = src.replace(old_boundary, new_boundary, 1)
+
+    agent_path.write_text(src, encoding="utf-8")
+    print("[OK] Patched AgentSwarmHostedService.cs with SwingRegimeEngine, toxicity guard, 24h time stop & pure realized PnL")
+else:
+    print("[OK] AgentSwarmHostedService.cs already patched")
+
+# --- C. Ensure LiveDashboard.tsx KPI grid fits all 7 cards cleanly ---
+dash_path = repo / "src/quant-ui/src/components/LiveDashboard.tsx"
+dash = dash_path.read_text(encoding="utf-8")
+if 'repeat(6,' in dash:
+    dash = dash.replace('repeat(6,', 'repeat(auto-fit, minmax(175px, 1fr))' if False else 'repeat(7,')
+    dash_path.write_text(dash, encoding="utf-8")
+    print("[OK] Expanded KPI header grid to 7 columns in LiveDashboard.tsx")
+elif 'repeat(5,' in dash:
+    dash = dash.replace('repeat(5,', 'repeat(7,')
+    dash_path.write_text(dash, encoding="utf-8")
+    print("[OK] Expanded KPI header grid to 7 columns in LiveDashboard.tsx")
+PYEOF
+
+# ---------------------------------------------------------------------------
+step "4/9 Writing Offline Meta-Labeler (src/quant_nn_worker/meta_labeler.py) & Wiring main.py"
+# ---------------------------------------------------------------------------
+cat << 'PYEOF' > "$REPO_ROOT/src/quant_nn_worker/meta_labeler.py"
+"""
+Offline 12-Month Walk-Forward PyTorch Meta-Labeler + Live Causal Scorer for quant-core.
+- CLI training mode: `python3 meta_labeler.py --train`
+- Live worker mode: `score_live_candidates(symbols, profile_key)`
+"""
+import argparse
+import json
+import math
+import os
+import sys
+import time
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+DAYS_BACK = 365
+SL_ATR_MULT = 1.5
+TP_ATR_MULT = 2.5
+MAX_HOLD_BARS = 24
+ARTIFACT_PATH = Path(os.getenv("NN_CHECKPOINT_BACKUP_DIR", "/worker/checkpoints")) / "meta_labeler_spot.pt"
+
+_LIVE_OHLCV_CACHE: Dict[str, Tuple[float, np.ndarray]] = {}
+_LOADED_MODEL_CACHE: Optional[Tuple[nn.Module, np.ndarray, np.ndarray, dict]] = None
+
+
+class MetaLabelNet(nn.Module):
+    def __init__(self, in_dim: int = 16):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, 64),
+            nn.LayerNorm(64),
+            nn.SiLU(),
+            nn.Dropout(0.25),
+            nn.Linear(64, 32),
+            nn.LayerNorm(32),
+            nn.SiLU(),
+            nn.Dropout(0.20),
+            nn.Linear(32, 1),
+        )
+
+    def forward(self, x):
+        return self.net(x).squeeze(-1)
+
+
+def fetch_klines_1h(symbol: str, days: int = DAYS_BACK, limit_only: Optional[int] = None) -> np.ndarray:
+    hosts = ["https://data-api.binance.vision", "https://api.binance.com"]
+    if limit_only is not None:
+        for host in hosts:
+            url = f"{host}/api/v3/klines?symbol={symbol}&interval=1h&limit={limit_only}"
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "quant-core-meta/2.0"})
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    batch = json.loads(resp.read().decode("utf-8"))
+                rows = [[float(k[0]), float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5])] for k in batch]
+                if rows:
+                    arr = np.array(rows, dtype=np.float64)
+                    _, idx = np.unique(arr[:, 0], return_index=True)
+                    return arr[idx]
+            except Exception:
+                continue
+        return np.empty((0, 6), dtype=np.float64)
+
+    now_ms = int(time.time() * 1000)
+    cursor = now_ms - days * 24 * 3600 * 1000
+    rows = []
+    while cursor < now_ms - 3600_000:
+        batch = None
+        for host in hosts:
+            url = f"{host}/api/v3/klines?symbol={symbol}&interval=1h&startTime={cursor}&limit=1000"
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "quant-core-meta/2.0"})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    batch = json.loads(resp.read().decode("utf-8"))
+                break
+            except Exception:
+                continue
+        if not batch:
+            break
+        for k in batch:
+            rows.append([float(k[0]), float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5])])
+        last_ts = int(batch[-1][0])
+        if len(batch) < 1000 or last_ts <= cursor:
+            break
+        cursor = last_ts + 3600_000
+
+    if not rows:
+        sys.exit(f"[FAIL] Could not fetch Binance 1h klines for {symbol}")
+    arr = np.array(rows, dtype=np.float64)
+    _, idx = np.unique(arr[:, 0], return_index=True)
+    return arr[idx]
+
+
+def ema(values: np.ndarray, period: int) -> np.ndarray:
+    out = np.full_like(values, np.nan, dtype=np.float64)
+    if len(values) < period:
+        return out
+    alpha = 2.0 / (period + 1.0)
+    out[period - 1] = np.mean(values[:period])
+    for i in range(period, len(values)):
+        out[i] = alpha * values[i] + (1.0 - alpha) * out[i - 1]
+    return out
+
+
+def compute_indicators(ohlcv: np.ndarray) -> Dict[str, np.ndarray]:
+    ts, o, h, l, c, v = [ohlcv[:, i] for i in range(6)]
+    n = len(c)
+
+    tr = np.zeros(n)
+    tr[0] = h[0] - l[0]
+    for i in range(1, n):
+        tr[i] = max(h[i] - l[i], abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1]))
+    atr14 = ema(tr, 14)
+    atr_pct = atr14 / np.maximum(c, 1e-9)
+
+    diff = np.diff(c, prepend=c[0])
+    gain = np.where(diff > 0, diff, 0.0)
+    loss = np.where(diff < 0, -diff, 0.0)
+    avg_gain = ema(gain, 14)
+    avg_loss = ema(loss, 14)
+    rs = avg_gain / np.maximum(avg_loss, 1e-12)
+    rsi14 = 100.0 - (100.0 / (1.0 + rs))
+
+    ema20 = ema(c, 20)
+    ema50 = ema(c, 50)
+    bb_pos = np.full(n, 0.5)
+    vol_z = np.zeros(n)
+    high20 = np.full(n, np.nan)
+    low20 = np.full(n, np.nan)
+
+    for i in range(24, n):
+        win_c = c[i - 20 : i]
+        std_c = np.std(win_c)
+        if std_c > 1e-12:
+            bb_pos[i] = (c[i] - (np.mean(win_c) - 2.0 * std_c)) / (4.0 * std_c)
+        high20[i] = np.max(h[i - 20 : i])
+        low20[i] = np.min(l[i - 20 : i])
+        win_v = v[i - 24 : i]
+        std_v = np.std(win_v)
+        vol_z[i] = (v[i] - np.mean(win_v)) / std_v if std_v > 1e-12 else 0.0
+
+    ema20_4h = np.full(n, np.nan)
+    ema50_4h = np.full(n, np.nan)
+    slope_4h = np.zeros(n)
+    buckets = (ts // (4 * 3600_000)).astype(np.int64)
+    closed_4h: List[float] = []
+    cur_e20 = cur_e50 = prev_e50 = np.nan
+    a20, a50 = 2.0 / 21.0, 2.0 / 51.0
+
+    for i in range(1, n):
+        if buckets[i] != buckets[i - 1]:
+            close_4h = c[i - 1]
+            closed_4h.append(close_4h)
+            if len(closed_4h) == 20:
+                cur_e20 = float(np.mean(closed_4h))
+            elif len(closed_4h) > 20:
+                cur_e20 = a20 * close_4h + (1.0 - a20) * cur_e20
+            if len(closed_4h) == 50:
+                cur_e50 = float(np.mean(closed_4h))
+                prev_e50 = cur_e50
+            elif len(closed_4h) > 50:
+                prev_e50 = cur_e50
+                cur_e50 = a50 * close_4h + (1.0 - a50) * cur_e50
+        ema20_4h[i] = cur_e20
+        ema50_4h[i] = cur_e50
+        if not np.isnan(cur_e50) and not np.isnan(prev_e50) and prev_e50 > 0:
+            slope_4h[i] = (cur_e50 - prev_e50) / prev_e50
+
+    return {
+        "ts": ts, "o": o, "h": h, "l": l, "c": c, "v": v,
+        "atr14": atr14, "atr_pct": atr_pct, "rsi14": rsi14,
+        "ema20": ema20, "ema50": ema50, "bb_pos": bb_pos, "vol_z": vol_z,
+        "high20": high20, "low20": low20,
+        "ema20_4h": ema20_4h, "ema50_4h": ema50_4h, "slope_4h": slope_4h,
+    }
+
+
+def extract_features(ind: Dict[str, np.ndarray], i: int, direction: int, setup_type: int) -> np.ndarray:
+    ts, c = ind["ts"], ind["c"]
+    atr14, atr_pct, rsi = ind["atr14"], ind["atr_pct"], ind["rsi14"]
+    ema20, ema50, bb, vz = ind["ema20"], ind["ema50"], ind["bb_pos"], ind["vol_z"]
+    e20_4h, e50_4h, s_4h = ind["ema20_4h"], ind["ema50_4h"], ind["slope_4h"]
+    hour = (int(ts[i] // 3600_000)) % 24
+    mom3 = (c[i] - c[i - 3]) / c[i - 3]
+    mom12 = (c[i] - c[i - 12]) / c[i - 12]
+    return np.array([
+        rsi[i] / 100.0,
+        (rsi[i] - rsi[i - 1]) / 20.0,
+        (c[i] - ema20[i]) / max(atr14[i], 1e-9),
+        (c[i] - ema50[i]) / max(atr14[i], 1e-9),
+        (c[i] - e50_4h[i]) / max(atr14[i], 1e-9),
+        (e20_4h[i] - e50_4h[i]) / max(atr14[i], 1e-9),
+        s_4h[i] * 100.0,
+        atr_pct[i] * 100.0,
+        np.clip(bb[i], -1.0, 2.0),
+        np.clip(vz[i], -3.0, 5.0),
+        mom3 * 100.0,
+        mom12 * 100.0,
+        float(direction),
+        float(setup_type),
+        math.sin(2.0 * math.pi * hour / 24.0),
+        math.cos(2.0 * math.pi * hour / 24.0),
+    ], dtype=np.float32)
+
+
+@dataclass
+class CandidateTrade:
+    symbol: str
+    entry_ts: float
+    exit_ts: float
+    direction: int
+    setup_type: int
+    features: np.ndarray
+    exit_kind: str
+    net_ret_spot: float
+    net_ret_perp: float
+    win_label_spot: float
+    win_label_perp: float
+
+
+def simulate_net_return(raw_ret: float, exit_kind: str, mode: str) -> float:
+    if mode == "SPOT":
+        entry_cost = 0.0002
+        exit_cost = 0.0000 if exit_kind == "TP" else (0.0014 if exit_kind == "SL" else 0.0012)
+    else:
+        entry_cost = 0.00025
+        exit_cost = 0.00015 if exit_kind == "TP" else (0.00075 if exit_kind == "SL" else 0.00065)
+    return raw_ret - entry_cost - exit_cost
+
+
+def generate_trades(symbol: str, ind: Dict[str, np.ndarray]) -> List[CandidateTrade]:
+    ts, o, h, l, c = ind["ts"], ind["o"], ind["h"], ind["l"], ind["c"]
+    atr14, atr_pct, rsi = ind["atr14"], ind["atr_pct"], ind["rsi14"]
+    h20, l20 = ind["high20"], ind["low20"]
+    e20_4h, e50_4h = ind["ema20_4h"], ind["ema50_4h"]
+
+    trades: List[CandidateTrade] = []
+    n = len(c)
+
+    for i in range(220, n - MAX_HOLD_BARS - 2):
+        if np.isnan(e50_4h[i]) or np.isnan(atr14[i]) or atr_pct[i] < 0.0035:
+            continue
+
+        bull_4h = c[i] > e50_4h[i] and e20_4h[i] > e50_4h[i]
+        bear_4h = c[i] < e50_4h[i] and e20_4h[i] < e50_4h[i]
+
+        direction = 0
+        setup_type = -1
+        if bull_4h and rsi[i - 1] < 44.0 and rsi[i] > rsi[i - 1] and c[i] > c[i - 1]:
+            direction, setup_type = 1, 0
+        elif bull_4h and c[i] > h20[i] and rsi[i] < 72.0:
+            direction, setup_type = 1, 1
+        elif not bull_4h and rsi[i - 1] < 27.0 and rsi[i] > rsi[i - 1] and c[i] > c[i - 1]:
+            direction, setup_type = 1, 0
+        elif bear_4h and rsi[i - 1] > 56.0 and rsi[i] < rsi[i - 1] and c[i] < c[i - 1]:
+            direction, setup_type = -1, 0
+        elif bear_4h and c[i] < l20[i] and rsi[i] > 28.0:
+            direction, setup_type = -1, 1
+
+        if direction == 0:
+            continue
+
+        entry_idx = i + 1
+        entry_p = o[entry_idx]
+        sl_dist = SL_ATR_MULT * atr14[i]
+        tp_dist = TP_ATR_MULT * atr14[i]
+        sl_p = entry_p - sl_dist if direction == 1 else entry_p + sl_dist
+        tp_p = entry_p + tp_dist if direction == 1 else entry_p - tp_dist
+
+        exit_idx = min(entry_idx + MAX_HOLD_BARS, n - 1)
+        exit_p = c[exit_idx]
+        exit_kind = "TIME"
+        for j in range(entry_idx, exit_idx + 1):
+            if direction == 1:
+                if l[j] <= sl_p:
+                    exit_idx, exit_p, exit_kind = j, sl_p, "SL"
+                    break
+                if h[j] >= tp_p:
+                    exit_idx, exit_p, exit_kind = j, tp_p, "TP"
+                    break
+            else:
+                if h[j] >= sl_p:
+                    exit_idx, exit_p, exit_kind = j, sl_p, "SL"
+                    break
+                if l[j] <= tp_p:
+                    exit_idx, exit_p, exit_kind = j, tp_p, "TP"
+                    break
+
+        raw_ret = direction * (exit_p - entry_p) / entry_p
+        net_spot = simulate_net_return(raw_ret, exit_kind, "SPOT")
+        net_perp = simulate_net_return(raw_ret, exit_kind, "PERP")
+        feats = extract_features(ind, i, direction, setup_type)
+        trades.append(CandidateTrade(
+            symbol=symbol, entry_ts=ts[entry_idx], exit_ts=ts[exit_idx],
+            direction=direction, setup_type=setup_type, features=feats,
+            exit_kind=exit_kind, net_ret_spot=net_spot, net_ret_perp=net_perp,
+            win_label_spot=1.0 if net_spot > 0 else 0.0,
+            win_label_perp=1.0 if net_perp > 0 else 0.0,
+        ))
+    return trades
+
+
+def train_and_eval(all_trades: List[CandidateTrade], mode: str):
+    torch.manual_seed(42)
+    np.random.seed(42)
+    filtered = [t for t in all_trades if (mode == "PERP" or t.direction == 1)]
+    filtered.sort(key=lambda t: t.entry_ts)
+    split = int(len(filtered) * 0.70)
+    train_t, test_t = filtered[:split], filtered[split:]
+
+    X_tr = np.stack([t.features for t in train_t])
+    y_tr = np.array([t.win_label_spot if mode == "SPOT" else t.win_label_perp for t in train_t], dtype=np.float32)
+    X_te = np.stack([t.features for t in test_t])
+
+    mu = X_tr.mean(axis=0, keepdims=True)
+    sd = X_tr.std(axis=0, keepdims=True) + 1e-6
+    X_tr_n = torch.tensor((X_tr - mu) / sd, dtype=torch.float32)
+    y_tr_t = torch.tensor(y_tr, dtype=torch.float32)
+    X_te_n = torch.tensor((X_te - mu) / sd, dtype=torch.float32)
+
+    model = MetaLabelNet(X_tr.shape[1])
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-2)
+    pos_weight = torch.tensor([(len(y_tr) - y_tr.sum()) / max(y_tr.sum(), 1.0)], dtype=torch.float32)
+    loss_fn = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+
+    model.train()
+    for _ in range(120):
+        opt.zero_grad()
+        loss = loss_fn(model(X_tr_n), y_tr_t)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+
+    model.eval()
+    with torch.no_grad():
+        probs = torch.sigmoid(model(X_te_n)).numpy()
+    return model, mu, sd, test_t, probs
+
+
+def eval_single_slot(test_t: List[CandidateTrade], probs: np.ndarray, mode: str, thresh: float) -> Dict[str, float]:
+    by_ts: Dict[float, List[Tuple[CandidateTrade, float]]] = {}
+    for t, p in zip(test_t, probs):
+        if p >= thresh:
+            by_ts.setdefault(t.entry_ts, []).append((t, float(p)))
+
+    busy_until = 0.0
+    taken_rets = []
+    tp_n = sl_n = 0
+    for ts_key in sorted(by_ts.keys()):
+        if ts_key < busy_until:
+            continue
+        best_t, _ = max(by_ts[ts_key], key=lambda item: item[1])
+        r = best_t.net_ret_spot if mode == "SPOT" else best_t.net_ret_perp
+        taken_rets.append(r)
+        busy_until = best_t.exit_ts
+        if best_t.exit_kind == "TP":
+            tp_n += 1
+        elif best_t.exit_kind == "SL":
+            sl_n += 1
+
+    oos_days = max((test_t[-1].exit_ts - test_t[0].entry_ts) / 86400_000.0, 1.0)
+    if not taken_rets:
+        return {"n": 0, "wr": 0, "bps": 0, "sharpe": 0, "dd": 0, "usd50_4w": 0, "usd1k_4w": 0, "tp": 0, "sl": 0}
+
+    arr = np.array(taken_rets)
+    wr = float(np.mean(arr > 0) * 100.0)
+    avg_bps = float(np.mean(arr) * 10_000.0)
+    std = float(np.std(arr))
+    sharpe = (float(np.mean(arr)) / std) * math.sqrt(len(arr) * (365.0 / oos_days)) if std > 1e-12 else 0.0
+
+    eq = np.cumprod(1.0 + 0.887 * arr)
+    peak = np.maximum.accumulate(eq)
+    max_dd = float(np.max((peak - eq) / peak) * 100.0)
+    total_ret = float(eq[-1] - 1.0)
+    ret_4w = (1.0 + total_ret) ** (28.0 / oos_days) - 1.0
+
+    return {
+        "n": len(arr), "wr": wr, "bps": avg_bps, "sharpe": sharpe, "dd": max_dd,
+        "usd50_4w": 50.72 * ret_4w, "usd1k_4w": 1000.0 * ret_4w, "tp": tp_n, "sl": sl_n,
+    }
+
+
+def _load_live_artifact():
+    global _LOADED_MODEL_CACHE
+    if _LOADED_MODEL_CACHE is not None:
+        return _LOADED_MODEL_CACHE
+    if not ARTIFACT_PATH.exists():
+        return None
+    bundle = torch.load(ARTIFACT_PATH, map_location="cpu", weights_only=False)
+    model = MetaLabelNet(16)
+    model.load_state_dict(bundle["state_dict"])
+    model.eval()
+    _LOADED_MODEL_CACHE = (model, bundle["mu"], bundle["sd"], bundle.get("oos_summary", {}))
+    return _LOADED_MODEL_CACHE
+
+
+def score_live_candidates(symbols: List[str], profile_key: str) -> Optional[dict]:
+    loaded = _load_live_artifact()
+    if loaded is None:
+        return None
+    model, mu, sd, oos_summary = loaded
+    now = time.time()
+    setup_type = 1 if "BREAKOUT" in profile_key.upper() else 0
+
+    scored: List[Tuple[str, float, float, str]] = []
+    for sym in symbols:
+        cached = _LIVE_OHLCV_CACHE.get(sym)
+        if cached is not None and (now - cached[0]) < 300.0:
+            ohlcv = cached[1]
+        else:
+            ohlcv = fetch_klines_1h(sym, limit_only=300)
+            if len(ohlcv) >= 220:
+                _LIVE_OHLCV_CACHE[sym] = (now, ohlcv)
+
+        if len(ohlcv) < 220:
+            scored.append((sym, 0.25, 0.0, "WARMING"))
+            continue
+
+        ind = compute_indicators(ohlcv)
+        i = len(ohlcv) - 2  # Strictly last completed 1h candle
+        if np.isnan(ind["ema50_4h"][i]) or np.isnan(ind["atr14"][i]):
+            scored.append((sym, 0.25, 0.0, "WARMING"))
+            continue
+
+        bull_4h = bool(ind["c"][i] > ind["ema50_4h"][i] and ind["ema20_4h"][i] > ind["ema50_4h"][i])
+        rsi = float(ind["rsi14"][i])
+        atr_bps = float(ind["atr_pct"][i] * 10_000.0)
+        regime = "BULL_4H" if bull_4h else ("OVERSOLD_4H" if rsi < 28.0 else "BEAR_4H")
+
+        feats = extract_features(ind, i, 1, setup_type)
+        x = torch.tensor((feats[None, :] - mu) / sd, dtype=torch.float32)
+        with torch.no_grad():
+            prob = float(torch.sigmoid(model(x)).item())
+
+        # Dampen spot long probability when 4h trend is bearish and not deeply oversold
+        if regime == "BEAR_4H":
+            prob = round(prob * 0.55, 4)
+
+        # Expected net edge (bps): P(win) * 2.5 ATR - (1 - P(win)) * (1.5 ATR + 14 bps friction)
+        expected_bps = prob * (TP_ATR_MULT * atr_bps) - (1.0 - prob) * (SL_ATR_MULT * atr_bps + 14.0)
+        scored.append((sym, round(prob, 4), round(expected_bps, 2), regime))
+
+    scored.sort(key=lambda item: (item[1], item[2]), reverse=True)
+    best_sym, best_prob, best_edge, best_regime = scored[0]
+    return {
+        "best_symbol": best_sym,
+        "confidence": best_prob,
+        "expected_edge_bps": max(0.0, best_edge),
+        "regime": best_regime,
+        "ranked_symbols": [s[0] for s in scored],
+        "oos_summary": oos_summary,
+    }
+
+
+def run_offline_training():
+    all_trades: List[CandidateTrade] = []
+    for sym in SYMBOLS:
+        print(f"[META-TRAIN] Fetching {DAYS_BACK}d 1h OHLCV for {sym}...", flush=True)
+        ohlcv = fetch_klines_1h(sym, DAYS_BACK)
+        ind = compute_indicators(ohlcv)
+        t_list = generate_trades(sym, ind)
+        print(f"  -> {len(ohlcv)} bars | {len(t_list)} candidate setups", flush=True)
+        all_trades.extend(t_list)
+
+    print("\n================ STRICT OUT-OF-SAMPLE RESULTS (LAST 30% / ~3.5 MONTHS) ================")
+    spot_saved = None
+    for mode, label in [("SPOT", "REVOLUT X SPOT (Long-Only, $45 Single Slot, 0%/0.09% + slip)"),
+                        ("PERP", "TWO-WAY PERPS  (Long+Short, $45 Single Slot, 0.015%/0.045% + slip)")]:
+        model, mu, sd, test_t, probs = train_and_eval(all_trades, mode)
+        print(f"\n--- {label} ---")
+        print(f"{'Gate':<16} | {'Trades':>6} | {'TP/SL':>7} | {'WR%':>5} | {'Edge(bps)':>9} | {'Sharpe':>6} | {'MaxDD%':>6} | {'4w@$50':>8} | {'4w@$1k':>9}")
+        print("-" * 98)
+        best_metrics = None
+        for name, th in [("Raw Base (0.00)", 0.00), ("Meta >= 0.50", 0.50), ("Meta >= 0.55", 0.55), ("Meta >= 0.60", 0.60)]:
+            m = eval_single_slot(test_t, probs, mode, th)
+            if th == 0.55:
+                best_metrics = m
+            print(
+                f"{name:<16} | {m['n']:>6} | {m['tp']:>3}/{m['sl']:<3} | {m['wr']:>5.1f} | "
+                f"{m['bps']:>+9.1f} | {m['sharpe']:>6.2f} | {m['dd']:>6.2f} | "
+                f"{m['usd50_4w']:>+8.2f} | {m['usd1k_4w']:>+9.2f}"
+            )
+        if mode == "SPOT":
+            spot_saved = (model, mu, sd, best_metrics or {})
+
+    if spot_saved is not None:
+        model, mu, sd, oos_sum = spot_saved
+        ARTIFACT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({
+            "state_dict": model.state_dict(),
+            "mu": mu,
+            "sd": sd,
+            "oos_summary": oos_sum,
+            "trained_at_utc": time.time(),
+        }, ARTIFACT_PATH)
+        print(f"\n[META-TRAIN] Saved frozen spot MetaLabelNet artifact -> {ARTIFACT_PATH}", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--train", action="store_true")
+    args = parser.parse_args()
+    if args.train:
+        run_offline_training()
+PYEOF
+ok "Created src/quant_nn_worker/meta_labeler.py"
+
+python3 - << 'PYEOF'
+import os
+from pathlib import Path
+
+repo = Path(os.environ["REPO_ROOT"]).resolve()
+m_path = repo / "src/quant_nn_worker/main.py"
+m_code = m_path.read_text(encoding="utf-8")
+
+if "NN_USE_META_LABELER" not in m_code:
+    m_code = m_code.replace(
+        'from execution_feedback import fetch_execution_reward_adjustment',
+        'from execution_feedback import fetch_execution_reward_adjustment\nfrom meta_labeler import score_live_candidates',
+        1,
+    )
+    m_code = m_code.replace(
+        'NN_FREEZE_LIVE_WEIGHTS = os.getenv("NN_FREEZE_LIVE_WEIGHTS", "false").strip().lower() in ("1", "true", "yes")',
+        'NN_FREEZE_LIVE_WEIGHTS = os.getenv("NN_FREEZE_LIVE_WEIGHTS", "false").strip().lower() in ("1", "true", "yes")\n'
+        'NN_USE_META_LABELER = os.getenv("NN_USE_META_LABELER", "false").strip().lower() in ("1", "true", "yes")\n'
+        'NN_DISABLE_ONLINE_BACKPROP = os.getenv("NN_DISABLE_ONLINE_BACKPROP", "false").strip().lower() in ("1", "true", "yes")\n'
+        'OOS_CLOSED_TRADES_ONLY = os.getenv("OOS_CLOSED_TRADES_ONLY", "false").strip().lower() in ("1", "true", "yes")',
+        1,
+    )
+    old_oos = """            WHERE profile_key = %s
+              AND (ABS(realized_pnl_usdt) > 0.00000001 OR ABS(sharpe_estimate) > 0.000001)"""
+    new_oos = """            WHERE profile_key = %s
+              AND (ABS(realized_pnl_usdt) > 0.00000001 OR ABS(sharpe_estimate) > 0.000001)
+              AND (%s = FALSE OR executed_moves::text LIKE '%%SELL_%%')"""
+    assert old_oos in m_code, "Could not locate OOS SQL in main.py"
+    m_code = m_code.replace(old_oos, new_oos, 1)
+    m_code = m_code.replace('(profile_key, window),', '(profile_key, OOS_CLOSED_TRADES_ONLY, window),', 1)
+
+    old_train = """            weights_frozen = bool(
+                NN_FREEZE_LIVE_WEIGHTS
+                and (profile_key in PINNED_PROFILES or PROMOTED_STREAK_BY_PROFILE.get(profile_key, 0) >= MIN_CONSECUTIVE_PROMOTED_GENS)
+            )
+            train_histories = None if weights_frozen else prior_histories"""
+    new_train = """            weights_frozen = bool(
+                NN_DISABLE_ONLINE_BACKPROP
+                or (NN_FREEZE_LIVE_WEIGHTS
+                    and (profile_key in PINNED_PROFILES or PROMOTED_STREAK_BY_PROFILE.get(profile_key, 0) >= MIN_CONSECUTIVE_PROMOTED_GENS))
+            )
+            train_histories = None if weights_frozen else prior_histories"""
+    assert old_train in m_code, "Could not locate weights_frozen block in main.py"
+    m_code = m_code.replace(old_train, new_train, 1)
+
+    old_edge = """            forecasts = result.get("forecast", {}).get("asset_forecasts", [])
+            top_edge_bps = max(
+                (abs(float(f.get("expected_return_bps", 0.0))) for f in forecasts),
+                default=0.0,
+            )"""
+    new_edge = """            forecasts = result.get("forecast", {}).get("asset_forecasts", [])
+            top_edge_bps = max(
+                (abs(float(f.get("expected_return_bps", 0.0))) for f in forecasts),
+                default=0.0,
+            )
+            if NN_USE_META_LABELER:
+                meta_score = score_live_candidates(task.candidate_symbols, profile_key)
+                if meta_score is not None:
+                    confidence = max(0.0, round(float(meta_score["confidence"]) - exec_penalty, 4))
+                    top_edge_bps = float(meta_score["expected_edge_bps"])
+                    for rep in result["replicas"]:
+                        rep["candidate_symbols"] = meta_score["ranked_symbols"]
+                    print(
+                        f"[META-LABELER] Profile={profile_key} | Best={meta_score['best_symbol']} | "
+                        f"P(win)={confidence*100:.1f}% | Edge={top_edge_bps:.1f}bps | Regime={meta_score['regime']}",
+                        flush=True,
+                    )"""
+    assert old_edge in m_code, "Could not locate top_edge_bps block in main.py"
+    m_code = m_code.replace(old_edge, new_edge, 1)
+
+    m_path.write_text(m_code, encoding="utf-8")
+    print("[OK] Wired offline MetaLabelNet & closed-trade OOS gate into src/quant_nn_worker/main.py")
+else:
+    print("[OK] src/quant_nn_worker/main.py already wired for MetaLabelNet")
+PYEOF
+
+# ---------------------------------------------------------------------------
+step "5/9 Writing Clean-Slate docker-compose.yml & Auditing .env Sizing Overrides"
+# ---------------------------------------------------------------------------
+cat << 'YAML' > "$REPO_ROOT/docker-compose.yml"
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-quantcore}
+      POSTGRES_USER: ${POSTGRES_USER:-quant}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-quant_secret}
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-quant} -d ${POSTGRES_DB:-quantcore}"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    restart: unless-stopped
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+      - "15692:15692"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  migrations:
+    build:
+      context: ./migrations
+      dockerfile: Dockerfile
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-quantcore}
+      POSTGRES_USER: ${POSTGRES_USER:-quant}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-quant_secret}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  nn-worker:
+    build:
+      context: .
+      dockerfile: src/quant_nn_worker/Dockerfile
+    restart: unless-stopped
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-quantcore}
+      POSTGRES_USER: ${POSTGRES_USER:-quant}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-quant_secret}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      QUANT_API_URL: http://quant-api:8080
+      NN_HIDDEN_DIM: ${NN_HIDDEN_DIM:-128}
+      POOL_REPLICATION_FACTOR: ${POOL_REPLICATION_FACTOR:-3}
+      CONFIDENCE_THRESHOLD: ${CONFIDENCE_THRESHOLD:-0.58}
+      MIN_CONSECUTIVE_PROMOTED_GENS: ${MIN_CONSECUTIVE_PROMOTED_GENS:-2}
+      OOS_LOOKBACK_EPISODES: ${OOS_LOOKBACK_EPISODES:-30}
+      MIN_OOS_EPISODES: ${MIN_OOS_EPISODES:-10}
+      MIN_OOS_SHARPE: ${MIN_OOS_SHARPE:-0.35}
+      MIN_OOS_WIN_RATE: ${MIN_OOS_WIN_RATE:-0.50}
+      OOS_CLOSED_TRADES_ONLY: ${OOS_CLOSED_TRADES_ONLY:-true}
+      REPLICA_JITTER_SPREAD: ${REPLICA_JITTER_SPREAD:-0.12}
+      NN_CHECKPOINT_BACKUP_DIR: /worker/checkpoints
+      NN_FREEZE_LIVE_WEIGHTS: ${NN_FREEZE_LIVE_WEIGHTS:-true}
+      NN_USE_META_LABELER: ${NN_USE_META_LABELER:-true}
+      NN_DISABLE_ONLINE_BACKPROP: ${NN_DISABLE_ONLINE_BACKPROP:-true}
+      NN_LEARNING_RATE: ${NN_LEARNING_RATE:-0.0005}
+      NN_GRAD_CLIP_NORM: ${NN_GRAD_CLIP_NORM:-0.5}
+      NN_CONFIDENCE_EMA_ALPHA: ${NN_CONFIDENCE_EMA_ALPHA:-0.25}
+    volumes:
+      - ./backups/nn_checkpoints:/worker/checkpoints
+    depends_on:
+      migrations:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+
+  quant-api:
+    build:
+      context: .
+      dockerfile: src/QuantCore.Api/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      ASPNETCORE_URLS: http://+:8080
+      POSTGRES_CONNECTION: Host=postgres;Port=5432;Database=${POSTGRES_DB:-quantcore};Username=${POSTGRES_USER:-quant};Password=${POSTGRES_PASSWORD:-quant_secret}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      BINANCE_WS_URL: ${BINANCE_WS_URL:-wss://stream.binance.com:9443/stream?streams=btcusdt@kline_1m/ethusdt@kline_1m/solusdt@kline_1m}
+      POOL_REPLICATION_FACTOR: ${POOL_REPLICATION_FACTOR:-3}
+      CONFIDENCE_THRESHOLD: ${CONFIDENCE_THRESHOLD:-0.58}
+      LOCK_TTL_SECONDS: ${LOCK_TTL_SECONDS:-5}
+      CLAIM_TTL_SECONDS: ${CLAIM_TTL_SECONDS:-960}
+      REAPER_INTERVAL_SECONDS: ${REAPER_INTERVAL_SECONDS:-15}
+    depends_on:
+      migrations:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+
+  quant-agents:
+    profiles: ["agents"]
+    build:
+      context: .
+      dockerfile: src/QuantCore.Agents/Dockerfile
+    restart: unless-stopped
+    command: ["--mode", "agent"]
+    environment:
+      QUANT_API_URL: http://quant-api:8080
+      QUANT_API_WS_URL: ws://quant-api:8080/api/v1/stream/live
+      POSTGRES_CONNECTION: Host=postgres;Port=5432;Database=${POSTGRES_DB:-quantcore};Username=${POSTGRES_USER:-quant};Password=${POSTGRES_PASSWORD:-quant_secret}
+      AGENT_PROFILE_KEY: ${AGENT_PROFILE_KEY:-ALL}
+      EPISODE_SETTLEMENT_MODE: ${EPISODE_SETTLEMENT_MODE:-CARRY_POSITIONS}
+      EPISODE_MAX_TICKS: ${EPISODE_MAX_TICKS:-900}
+      EPISODE_MAX_SECONDS: ${EPISODE_MAX_SECONDS:-900}
+      ENABLE_SWING_MODE: ${ENABLE_SWING_MODE:-true}
+      ENABLE_TOXICITY_GUARD: ${ENABLE_TOXICITY_GUARD:-true}
+      TOXICITY_DROP_BPS: ${TOXICITY_DROP_BPS:-4.0}
+      MAX_HOLD_HOURS: ${MAX_HOLD_HOURS:-24}
+      ENABLE_SIGNAL_ENTRY_GATE: ${ENABLE_SIGNAL_ENTRY_GATE:-true}
+      ALLOW_SYNTHETIC_TRADING: ${ALLOW_SYNTHETIC_TRADING:-false}
+      USE_DYNAMIC_INTRADAY_ATR: ${USE_DYNAMIC_INTRADAY_ATR:-true}
+      MIN_INTRADAY_ATR_PCT: ${MIN_INTRADAY_ATR_PCT:-0.0040}
+      MAX_INTRADAY_ATR_PCT: ${MAX_INTRADAY_ATR_PCT:-0.0250}
+      MIN_ENTRY_RANGE_BPS: ${MIN_ENTRY_RANGE_BPS:-35.0}
+      MIN_TAKE_PROFIT_RR: ${MIN_TAKE_PROFIT_RR:-1.50}
+      MAX_TAKE_PROFIT_RR: ${MAX_TAKE_PROFIT_RR:-2.50}
+      EXECUTION_GATEWAY: ${EXECUTION_GATEWAY:-REVOLUT_X}
+      REVX_AUTH_PROVIDER: ${REVX_AUTH_PROVIDER:-ED25519}
+      REVX_DRY_RUN: ${REVX_DRY_RUN:-true}
+      REVX_TARGET_ORDER_USDT: ${REVX_TARGET_ORDER_USDT:-45}
+      REVX_MAX_ORDER_USDT: ${REVX_MAX_ORDER_USDT:-48}
+      REVX_MAX_EXIT_USDT: ${REVX_MAX_EXIT_USDT:-60}
+      REVX_MAX_CONCURRENT_POSITIONS: ${REVX_MAX_CONCURRENT_POSITIONS:-1}
+      REVX_MIN_DELTA_USDT: ${REVX_MIN_DELTA_USDT:-10}
+      REVX_MIN_LIVE_CONFIDENCE: ${REVX_MIN_LIVE_CONFIDENCE:-0.58}
+      REVX_MIN_EDGE_BPS: ${REVX_MIN_EDGE_BPS:-10.0}
+      REVX_MAKER_OFFSET_BPS: ${REVX_MAKER_OFFSET_BPS:-2.0}
+      REVX_USE_ORDERBOOK_PRICING: ${REVX_USE_ORDERBOOK_PRICING:-true}
+      REVX_ENABLE_FILL_RECONCILIATION: ${REVX_ENABLE_FILL_RECONCILIATION:-true}
+      REVX_FILL_TIMEOUT_SECONDS: ${REVX_FILL_TIMEOUT_SECONDS:-8}
+      REVX_CHAMPION_REPLICA_INDEX: ${REVX_CHAMPION_REPLICA_INDEX:-1}
+      REVX_API_BASE_URL: ${REVX_API_BASE_URL:-https://revx.revolut.com}
+      REVX_API_KEY: ${REVX_API_KEY:-}
+      REVX_PRIVATE_KEY_PEM: ${REVX_PRIVATE_KEY_PEM:-}
+    depends_on:
+      quant-api:
+        condition: service_started
+YAML
+ok "Wrote clean-slate docker-compose.yml"
+
+# Update stale non-secret sizing keys in .env if present (never touches API keys/PEM)
+if [[ -f "$REPO_ROOT/.env" ]]; then
+  python3 - << 'PYEOF'
+import os
+from pathlib import Path
+
+env_path = Path(os.environ["REPO_ROOT"]) / ".env"
+updates = {
+    "REVX_DRY_RUN": "true",
+    "REVX_TARGET_ORDER_USDT": "45",
+    "REVX_MAX_ORDER_USDT": "48",
+    "REVX_MAX_EXIT_USDT": "60",
+    "REVX_MAX_CONCURRENT_POSITIONS": "1",
+    "REVX_MIN_LIVE_CONFIDENCE": "0.58",
+}
+lines = env_path.read_text(encoding="utf-8").splitlines()
+out = []
+changed = []
+for ln in lines:
+    stripped = ln.strip()
+    matched = False
+    for k, v in updates.items():
+        if stripped.startswith(f"{k}="):
+            out.append(f"{k}={v}")
+            changed.append(f"{k}={v}")
+            matched = True
+            break
+    if not matched:
+        out.append(ln)
+if changed:
+    env_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    print("[OK] Synced .env overrides:", ", ".join(changed))
+else:
+    print("[OK] .env has no stale sizing overrides")
+PYEOF
+fi
+
+# ---------------------------------------------------------------------------
+step "6/9 Running .NET 9 Test Suites & Building All Fresh Container Images"
+# ---------------------------------------------------------------------------
+dotnet test "$REPO_ROOT/tests/QuantCore.Tests/QuantCore.Tests.csproj" -c Release --nologo -v minimal
+dotnet test "$REPO_ROOT/tests/QuantCore.Agents.Tests/QuantCore.Agents.Tests.csproj" -c Release --nologo -v minimal
+ok "All .NET 9 unit tests passed"
+
+dc build migrations nn-worker
+dc build --no-cache quant-api
+dc --profile agents build quant-agents
+ok "All container images built cleanly"
+
+# ---------------------------------------------------------------------------
+step "7/9 Running Python Pytest Suite & 12-Month Offline PyTorch Meta-Labeler Training"
+# ---------------------------------------------------------------------------
+dc run --rm --no-deps -T \
+  -v "$REPO_ROOT/tests:/tests" \
+  -e PYTHONPATH="/worker:/worker/quant_nn_engine" \
+  nn-worker \
+  pytest /tests/quant_nn_worker_tests /tests/quant_nn_engine_tests -q
+ok "All Python unit tests passed"
+
+dc run --rm --no-deps -T nn-worker python3 /worker/meta_labeler.py --train
+ok "Offline Meta-Labeler trained & saved to backups/nn_checkpoints/meta_labeler_spot.pt"
+
+# ---------------------------------------------------------------------------
+step "8/9 Booting Clean-Slate Infrastructure, API, Worker & 6 Swing Agents (DRY_RUN=true)"
+# ---------------------------------------------------------------------------
+dc up -d postgres rabbitmq
+dc run --rm migrations
+dc up -d nn-worker quant-api
+
+READY=0
+for i in {1..30}; do
+  CODE=$(curl -s --max-time 2 -o /dev/null -w "%{http_code}" http://localhost:8080/health/ready || echo "000")
+  if [[ "$CODE" == "200" ]]; then
+    ok "quant-api is READY"
+    READY=1
+    break
+  fi
+  sleep 1
+done
+[[ "$READY" == "1" ]] || fail "quant-api did not become ready within 30s"
+
+dc --profile agents up -d --scale quant-agents=6 quant-agents
+
+# ---------------------------------------------------------------------------
+step "9/9 Verifying Clean-Slate Containers, Env & Fee Telemetry"
+# ---------------------------------------------------------------------------
+sleep 6
+dc --profile agents ps
+
+echo "--- Container Active Config (quant-agents-1) ---"
+docker exec quant-core-quant-agents-1 sh -c '
+  echo "EXECUTION_GATEWAY=$EXECUTION_GATEWAY | AUTH=$REVX_AUTH_PROVIDER | DRY_RUN=$REVX_DRY_RUN"
+  echo "SWING_MODE=$ENABLE_SWING_MODE | TOXICITY_GUARD=$ENABLE_TOXICITY_GUARD | MAX_CONCURRENT=$REVX_MAX_CONCURRENT_POSITIONS"
+  echo "TARGET=$REVX_TARGET_ORDER_USDT | MAX_ORDER=$REVX_MAX_ORDER_USDT | MIN_CONF=$REVX_MIN_LIVE_CONFIDENCE"
+'
+
+echo "--- Fee Telemetry API ---"
+curl -s http://localhost:8080/api/v1/telemetry/fees && echo
+
+echo "--- Latest nn-worker Output ---"
+dc logs --tail=15 nn-worker
+
+ok "Clean-slate rebuild complete! Hard-refresh http://localhost:8080 (Cmd+Shift+R)."

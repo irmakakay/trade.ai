@@ -46,8 +46,9 @@ public sealed class AgentSwarmHostedService : BackgroundService
     // Tracks carried open positions across generations per (ProfileKey, Symbol) so agents
     // do not pay repeated 10 bps entry taker fees when continuing an existing trend slice.
     private readonly ConcurrentDictionary<string, CarriedPositionState> _carriedPositions = new();
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (decimal OriginalEntryPrice, decimal LastMarkPrice)> _carriedPriceState = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (decimal OriginalEntryPrice, decimal LastMarkPrice, DateTimeOffset EntryUtc, decimal EntryFeeUsdt)> _carriedPriceState = new();
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Queue<decimal>> _sharedPriceWindows = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SwingRegimeEngine _swingEngine;
 
     public AgentSwarmHostedService(
         IQuantApiClient apiClient,
@@ -63,6 +64,7 @@ public sealed class AgentSwarmHostedService : BackgroundService
         _config = config;
         _logger = logger;
         _executionGateway = executionGateway ?? new SimulatedExecutionGateway();
+        _swingEngine = new SwingRegimeEngine(config, logger);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -133,10 +135,34 @@ public sealed class AgentSwarmHostedService : BackgroundService
         decimal minEntryRangeBps = _config.GetValue<decimal>("MIN_ENTRY_RANGE_BPS", 15.0m);
         decimal minTakeProfitRr = _config.GetValue<decimal>("MIN_TAKE_PROFIT_RR", 1.20m);
         decimal maxTakeProfitRr = _config.GetValue<decimal>("MAX_TAKE_PROFIT_RR", 2.20m);
+        bool enableSwingMode = _config.GetValue<bool>("ENABLE_SWING_MODE", false);
+        bool enableToxicityGuard = _config.GetValue<bool>("ENABLE_TOXICITY_GUARD", false);
+        decimal toxicityDropBps = _config.GetValue<decimal>("TOXICITY_DROP_BPS", 4.0m);
+        double maxHoldHours = _config.GetValue<double>("MAX_HOLD_HOURS", 24.0);
+
+        if (enableSwingMode)
+        {
+            foreach (var cSym in candidateSymbols)
+            {
+                await _swingEngine.EnsureWarmAsync(cSym, stoppingToken);
+                string carryKey = $"{slot.ProfileKey}:{slot.ReplicaIndex}:{cSym}";
+                if (!_carriedPositions.ContainsKey(carryKey))
+                {
+                    var restored = await _swingEngine.TryLoadPersistedPositionAsync(cSym, stoppingToken);
+                    if (restored is not null && restored.Quantity > 0m)
+                    {
+                        _carriedPositions[carryKey] = new CarriedPositionState(cSym, restored.Quantity, restored.EntryPrice);
+                        _carriedPriceState[carryKey] = (restored.EntryPrice, restored.EntryPrice, restored.OpenedUtc, restored.EntryFeeUsdt);
+                    }
+                }
+            }
+        }
 
         var openQuantities = new Dictionary<string, decimal>();
         var originalEntryPrices = new Dictionary<string, decimal>();
         var episodeMarkPrices = new Dictionary<string, decimal>();
+        var entryTimestamps = new Dictionary<string, DateTimeOffset>();
+        var entryFeesPaid = new Dictionary<string, decimal>();
         var latestPrices = new Dictionary<string, decimal>();
         var moves = new List<ExecutedMoveRecord>();
 
@@ -204,6 +230,8 @@ public sealed class AgentSwarmHostedService : BackgroundService
                             _carriedPriceState.TryRemove(pendingCarryKey, out var priceState);
                             decimal markBasis = priceState.LastMarkPrice > 0m ? priceState.LastMarkPrice : tick.Price;
                             decimal origBasis = priceState.OriginalEntryPrice > 0m ? priceState.OriginalEntryPrice : markBasis;
+                            DateTimeOffset origEntryUtc = priceState.EntryUtc == default ? DateTimeOffset.UtcNow : priceState.EntryUtc;
+                            decimal prevEntryFee = priceState.EntryFeeUsdt;
 
                             var claim = await _apiClient.ClaimSymbolSliceAsync(
                                 new ShareSliceClaimRequest(
@@ -229,7 +257,9 @@ public sealed class AgentSwarmHostedService : BackgroundService
                             openQuantities[tick.Symbol] = activeQty;
                             originalEntryPrices[tick.Symbol] = blendedOrigBasis;
                             episodeMarkPrices[tick.Symbol] = markBasis;
-                            realizedPnlUsdt -= deltaFee;
+                            entryTimestamps[tick.Symbol] = origEntryUtc;
+                            entryFeesPaid[tick.Symbol] = prevEntryFee + deltaFee;
+                            if (!enableSwingMode) realizedPnlUsdt -= deltaFee;
 
                             initialNotionalUsdt = activeQty * markBasis;
                             peakEquityUsdt = initialNotionalUsdt + (activeQty * (tick.Price - markBasis)) - deltaFee;
@@ -259,9 +289,30 @@ public sealed class AgentSwarmHostedService : BackgroundService
                     }
                     else
                     {
-                        if (enableSignalEntryGate && !PassesEntrySignalGate(slot.ProfileKey, strat.EntryThreshold, winSnapshot, minEntryRangeBps))
+                        if (enableSwingMode)
                         {
-                            continue;
+                            if (!await _swingEngine.PassesH2EntryAsync(
+                                    tick.Symbol,
+                                    tick.Price,
+                                    candidateSymbols,
+                                    winSnapshot,
+                                    enableToxicityGuard,
+                                    toxicityDropBps,
+                                    linkedCts.Token))
+                            {
+                                continue;
+                            }
+                        }
+                        else
+                        {
+                            if (enableSignalEntryGate && !PassesEntrySignalGate(slot.ProfileKey, strat.EntryThreshold, winSnapshot, minEntryRangeBps))
+                            {
+                                continue;
+                            }
+                            if (enableToxicityGuard && !SwingRegimeEngine.PassesBinanceToxicityGuard(winSnapshot, toxicityDropBps))
+                            {
+                                continue;
+                            }
                         }
 
                         var claim = await _apiClient.ClaimSymbolSliceAsync(
@@ -279,7 +330,16 @@ public sealed class AgentSwarmHostedService : BackgroundService
                             openQuantities[tick.Symbol] = claim.ReservedQuantity;
                             originalEntryPrices[tick.Symbol] = tick.Price;
                             episodeMarkPrices[tick.Symbol] = tick.Price;
-                            realizedPnlUsdt -= entryFee;
+                            entryTimestamps[tick.Symbol] = DateTimeOffset.UtcNow;
+                            entryFeesPaid[tick.Symbol] = entryFee;
+                            if (enableSwingMode)
+                            {
+                                await _swingEngine.RecordOpenPositionAsync(tick.Symbol, tick.Price, claim.ReservedQuantity, entryFee, linkedCts.Token);
+                            }
+                            else
+                            {
+                                realizedPnlUsdt -= entryFee;
+                            }
 
                             initialNotionalUsdt = claim.ReservedQuantity * tick.Price;
                             peakEquityUsdt = initialNotionalUsdt - entryFee;
@@ -313,12 +373,23 @@ public sealed class AgentSwarmHostedService : BackgroundService
                     decimal markEntryPrice = episodeMarkPrices[tick.Symbol];
                     decimal priceReturnPct = (tick.Price - origEntryPrice) / origEntryPrice;
 
-                    decimal effectiveAtrPct = useDynamicIntradayAtr
-                        ? ComputeIntradayAtrPct(winSnapshot, minIntradayAtrPct, maxIntradayAtrPct)
-                        : BaseAtrPct;
+                    H2ExitDecision? h2Exit = enableSwingMode
+                        ? await _swingEngine.EvaluateOpenPositionExitAsync(
+                            tick.Symbol,
+                            tick.Price,
+                            origEntryPrice,
+                            entryTimestamps.TryGetValue(tick.Symbol, out var h2OpenUtc) ? h2OpenUtc : DateTimeOffset.UtcNow,
+                            linkedCts.Token)
+                        : null;
+                    decimal effectiveAtrPct = enableSwingMode
+                        ? _swingEngine.GetHourlyAtrPct(tick.Symbol, minIntradayAtrPct, maxIntradayAtrPct)
+                        : (useDynamicIntradayAtr
+                            ? ComputeIntradayAtrPct(winSnapshot, minIntradayAtrPct, maxIntradayAtrPct)
+                            : BaseAtrPct);
+                    decimal effectiveSlAtr = enableSwingMode ? Math.Clamp(strat.StopLossAtr, 1.25m, 1.85m) : strat.StopLossAtr;
                     decimal effectiveTpRr = Math.Clamp(strat.TakeProfitRr, minTakeProfitRr, maxTakeProfitRr);
-                    decimal stopLossPct = -strat.StopLossAtr * effectiveAtrPct;
-                    decimal takeProfitPct = strat.StopLossAtr * effectiveAtrPct * effectiveTpRr;
+                    decimal stopLossPct = -effectiveSlAtr * effectiveAtrPct;
+                    decimal takeProfitPct = effectiveSlAtr * effectiveAtrPct * effectiveTpRr;
 
                     decimal currentPositionValue = heldQty * tick.Price;
                     decimal currentEquity = initialNotionalUsdt + realizedPnlUsdt + (heldQty * (tick.Price - markEntryPrice));
@@ -344,19 +415,36 @@ public sealed class AgentSwarmHostedService : BackgroundService
                         if (dd > maxDrawdownPct) maxDrawdownPct = Math.Round(dd, 4);
                     }
 
-                    // Dynamic Stop-Loss or Take-Profit Exit (evaluated against true original entry price)
-                    if (priceReturnPct <= stopLossPct || priceReturnPct >= takeProfitPct)
-                    {
-                        string exitAction = priceReturnPct >= takeProfitPct ? "SELL_TAKE_PROFIT" : "SELL_STOP_LOSS";
-                        decimal exitFee = Math.Round(currentPositionValue * (exitAction == "SELL_TAKE_PROFIT" ? MakerFeeRate : TakerFeeRate), 8);
-                        decimal episodeDeltaPnl = heldQty * (tick.Price - markEntryPrice);
+                    bool h2ShouldExit = enableSwingMode && h2Exit is not null && h2Exit.ShouldExit;
 
-                        realizedPnlUsdt += episodeDeltaPnl - exitFee;
+                    // H2 Regime Exit (TREND trailing/Donchian-10 OR M1B SL/0%-Maker-TP/72h-TimeStop) or legacy ATR exit
+                    if (h2ShouldExit || (!enableSwingMode && (priceReturnPct <= stopLossPct || priceReturnPct >= takeProfitPct)))
+                    {
+                        string exitAction = h2ShouldExit
+                            ? h2Exit!.ExitAction
+                            : (priceReturnPct >= takeProfitPct ? "SELL_TAKE_PROFIT" : "SELL_STOP_LOSS");
+                        bool useMakerExit = h2ShouldExit
+                            ? h2Exit!.UseMakerExit
+                            : (exitAction == "SELL_TAKE_PROFIT");
+                        decimal exitFee = Math.Round(currentPositionValue * (useMakerExit ? MakerFeeRate : TakerFeeRate), 8);
+
+                        if (enableSwingMode)
+                        {
+                            decimal totalEntryFee = entryFeesPaid.GetValueOrDefault(tick.Symbol, 0m);
+                            realizedPnlUsdt += heldQty * (tick.Price - origEntryPrice) - totalEntryFee - exitFee;
+                            await _swingEngine.RecordClosedPositionAsync(tick.Symbol, exitAction, linkedCts.Token);
+                        }
+                        else
+                        {
+                            decimal episodeDeltaPnl = heldQty * (tick.Price - markEntryPrice);
+                            realizedPnlUsdt += episodeDeltaPnl - exitFee;
+                        }
+
                         openQuantities[tick.Symbol] = 0m;
                         _carriedPriceState.TryRemove($"{slot.ProfileKey}:{slot.ReplicaIndex}:{tick.Symbol}", out _);
 
                         var sellRes = await _executionGateway.SubmitOrderAsync(
-                            new ExecutionOrderRequest(Guid.NewGuid(), tick.Symbol, "sell", heldQty, tick.Price, strat.IsPromotedLive, slot.ReplicaIndex, strat.ModelConfidence, strat.ExpectedEdgeBps, exitAction == "SELL_TAKE_PROFIT" ? "TAKE_PROFIT" : "STOP_LOSS", slot.ProfileKey, isSyntheticTick),
+                            new ExecutionOrderRequest(Guid.NewGuid(), tick.Symbol, "sell", heldQty, tick.Price, strat.IsPromotedLive, slot.ReplicaIndex, strat.ModelConfidence, strat.ExpectedEdgeBps, useMakerExit ? "TAKE_PROFIT" : "STOP_LOSS", slot.ProfileKey, isSyntheticTick),
                             linkedCts.Token);
                         if (!sellRes.Accepted)
                         {
@@ -389,13 +477,18 @@ public sealed class AgentSwarmHostedService : BackgroundService
                 episodeMarkPrices.TryGetValue(sym, out decimal markP) &&
                 originalEntryPrices.TryGetValue(sym, out decimal origP))
             {
-                realizedPnlUsdt += qty * (lastP - markP);
+                if (!enableSwingMode)
+                {
+                    realizedPnlUsdt += qty * (lastP - markP);
+                }
 
                 if (isCarryMode)
                 {
                     string carryKey = $"{slot.ProfileKey}:{slot.ReplicaIndex}:{sym}";
+                    var openUtc = entryTimestamps.TryGetValue(sym, out var tsVal) ? tsVal : DateTimeOffset.UtcNow;
+                    var feePaid = entryFeesPaid.GetValueOrDefault(sym, 0m);
                     _carriedPositions[carryKey] = new CarriedPositionState(sym, qty, lastP);
-                    _carriedPriceState[carryKey] = (origP, lastP);
+                    _carriedPriceState[carryKey] = (origP, lastP, openUtc, feePaid);
                 }
             }
         }

@@ -190,7 +190,7 @@ export const LiveDashboard: React.FC = () => {
         </div>
       </div>
 
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(6, 1fr)", gap: "10px", marginBottom: "16px" }}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: "10px", marginBottom: "16px" }}>
         {SYMBOLS.map((sym) => {
           const active = selectedSymbol === sym;
           const p = latestPrices[sym];

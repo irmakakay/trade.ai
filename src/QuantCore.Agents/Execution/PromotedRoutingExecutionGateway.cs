@@ -1,3 +1,4 @@
+using QuantCore.Agents.Services;
 using System.Collections.Concurrent;
 using Npgsql;
 
@@ -80,6 +81,15 @@ public sealed class PromotedRoutingExecutionGateway : IOrderExecutionGateway
         }
 
         decimal cappedNotional = Math.Min(targetOrderUsdt, maxOrderUsdt * 0.96m);
+        if (_config.GetValue<bool>("H2_ENABLE_VOL_TARGETING", false))
+        {
+            decimal equityUsdt = _config.GetValue<decimal>("H2_ACCOUNT_EQUITY_USDT", 50.72m);
+            decimal riskPct = _config.GetValue<decimal>("H2_RISK_PCT_PER_TRADE", 0.025m);
+            decimal stopDistPct = SwingRegimeEngine.TryGetPlannedStopDistancePct(request.Symbol, 0.06m);
+            decimal allocFrac = Math.Clamp(riskPct / Math.Max(stopDistPct, 0.005m), 0.05m, 0.887m);
+            decimal volNotional = Math.Round(equityUsdt * allocFrac, 2, MidpointRounding.ToZero);
+            cappedNotional = Math.Min(cappedNotional, volNotional);
+        }
         if (request.ReferencePrice <= 0m || cappedNotional < minDeltaUsdt)
         {
             return await _simulatedGateway.SubmitOrderAsync(request, ct);
@@ -134,8 +144,11 @@ public sealed class PromotedRoutingExecutionGateway : IOrderExecutionGateway
 
     private async Task<bool> TryReserveNewLivePositionAsync(string symbol, decimal qty, decimal price, Guid orderId, CancellationToken ct)
     {
+        int maxConcurrent = Math.Max(1, _config.GetValue<int>("REVX_MAX_CONCURRENT_POSITIONS", 3));
+
         if (string.IsNullOrWhiteSpace(_pgConnStr))
         {
+            if (_fallbackPositions.Count >= maxConcurrent) return false;
             return _fallbackPositions.TryAdd(symbol, qty);
         }
 
@@ -145,11 +158,27 @@ public sealed class PromotedRoutingExecutionGateway : IOrderExecutionGateway
             await conn.OpenAsync(ct);
             await EnsureSchemaAsync(conn, ct);
 
+            await using var tx = await conn.BeginTransactionAsync(ct);
+            await using (var lockCmd = new NpgsqlCommand("SELECT pg_advisory_xact_lock(98421001);", conn, tx))
+            {
+                await lockCmd.ExecuteNonQueryAsync(ct);
+            }
+
+            await using (var cntCmd = new NpgsqlCommand("SELECT COUNT(*) FROM live_venue_positions;", conn, tx))
+            {
+                long openCount = Convert.ToInt64(await cntCmd.ExecuteScalarAsync(ct));
+                if (openCount >= maxConcurrent)
+                {
+                    await tx.RollbackAsync(ct);
+                    return false;
+                }
+            }
+
             const string sql = @"
                 INSERT INTO live_venue_positions (symbol, provider, open_qty, avg_entry_price, last_order_id, updated_at)
                 VALUES (@Symbol, @Provider, @Qty, @Price, @OrderId, NOW())
                 ON CONFLICT (symbol) DO NOTHING;";
-            await using var cmd = new NpgsqlCommand(sql, conn);
+            await using var cmd = new NpgsqlCommand(sql, conn, tx);
             cmd.Parameters.AddWithValue("Symbol", symbol.ToUpperInvariant());
             cmd.Parameters.AddWithValue("Provider", _liveGateway.ProviderName);
             cmd.Parameters.AddWithValue("Qty", qty);
@@ -157,6 +186,7 @@ public sealed class PromotedRoutingExecutionGateway : IOrderExecutionGateway
             cmd.Parameters.AddWithValue("OrderId", orderId);
 
             int inserted = await cmd.ExecuteNonQueryAsync(ct);
+            await tx.CommitAsync(ct);
             return inserted == 1;
         }
         catch (Exception ex)

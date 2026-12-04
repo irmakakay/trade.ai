@@ -13,6 +13,8 @@ from psycopg.rows import dict_row
 from adapter.queue_consumer import INPUT_QUEUE, OUTPUT_QUEUE, process_single_task
 from adapter.schemas import InputTaskMessage, TaskCommandType
 from execution_feedback import fetch_execution_reward_adjustment
+from meta_labeler import score_live_candidates
+from h2_regime_monitor import evaluate_h2_regime
 from quant_nn_engine import BrainStateCodec, QuantBrainBridge, ReplicaHistoryRecord
 
 CONFIDENCE_THRESHOLD = float(os.getenv("CONFIDENCE_THRESHOLD", "0.75"))
@@ -23,6 +25,11 @@ MAX_CHECKPOINTS_RETAINED = int(os.getenv("MAX_CHECKPOINTS_RETAINED", "25"))
 MIN_CONSECUTIVE_PROMOTED_GENS = int(os.getenv("MIN_CONSECUTIVE_PROMOTED_GENS", "2"))
 NN_CHECKPOINT_BACKUP_DIR = os.getenv("NN_CHECKPOINT_BACKUP_DIR", "/worker/checkpoints")
 NN_FREEZE_LIVE_WEIGHTS = os.getenv("NN_FREEZE_LIVE_WEIGHTS", "false").strip().lower() in ("1", "true", "yes")
+NN_USE_META_LABELER = os.getenv("NN_USE_META_LABELER", "false").strip().lower() in ("1", "true", "yes")
+NN_DISABLE_ONLINE_BACKPROP = os.getenv("NN_DISABLE_ONLINE_BACKPROP", "false").strip().lower() in ("1", "true", "yes")
+OOS_CLOSED_TRADES_ONLY = os.getenv("OOS_CLOSED_TRADES_ONLY", "false").strip().lower() in ("1", "true", "yes")
+DETERMINISTIC_H2_MODE = os.getenv("DETERMINISTIC_H2_MODE", "false").strip().lower() in ("1", "true", "yes")
+H2_ADX_SWITCH = float(os.getenv("H2_ADX_SWITCH", "20.0"))
 
 # Rolling Out-Of-Sample (OOS) promotion gates over recent executed episodes
 OOS_LOOKBACK_EPISODES = int(os.getenv("OOS_LOOKBACK_EPISODES", "30"))
@@ -202,6 +209,7 @@ def fetch_rolling_oos_metrics(cur, profile_key: str, window: int) -> dict[str, f
             FROM trading_history
             WHERE profile_key = %s
               AND (ABS(realized_pnl_usdt) > 0.00000001 OR ABS(sharpe_estimate) > 0.000001)
+              AND (%s = FALSE OR executed_moves::text LIKE '%%SELL_%%')
             ORDER BY completed_at DESC
             LIMIT %s
         )
@@ -212,7 +220,7 @@ def fetch_rolling_oos_metrics(cur, profile_key: str, window: int) -> dict[str, f
             COALESCE(AVG(CASE WHEN realized_pnl_usdt > 0 THEN 1.0 ELSE 0.0 END), 0.0)::float AS win_rate
         FROM recent_executed;
         """,
-        (profile_key, window),
+        (profile_key, OOS_CLOSED_TRADES_ONLY, window),
     )
     row = cur.fetchone() or {}
     return {
@@ -243,8 +251,9 @@ def handle_task(task: InputTaskMessage) -> tuple[float, dict]:
 
             # Frozen-weights canary mode: skip online PyTorch backprop on pinned/promoted live profiles
             weights_frozen = bool(
-                NN_FREEZE_LIVE_WEIGHTS
-                and (profile_key in PINNED_PROFILES or PROMOTED_STREAK_BY_PROFILE.get(profile_key, 0) >= MIN_CONSECUTIVE_PROMOTED_GENS)
+                NN_DISABLE_ONLINE_BACKPROP
+                or (NN_FREEZE_LIVE_WEIGHTS
+                    and (profile_key in PINNED_PROFILES or PROMOTED_STREAK_BY_PROFILE.get(profile_key, 0) >= MIN_CONSECUTIVE_PROMOTED_GENS))
             )
             train_histories = None if weights_frozen else prior_histories
 
@@ -284,6 +293,30 @@ def handle_task(task: InputTaskMessage) -> tuple[float, dict]:
                 (abs(float(f.get("expected_return_bps", 0.0))) for f in forecasts),
                 default=0.0,
             )
+            if DETERMINISTIC_H2_MODE:
+                h2_state = evaluate_h2_regime(adx_switch=H2_ADX_SWITCH)
+                confidence = max(0.0, round(float(h2_state["confidence"]) - exec_penalty, 4))
+                top_edge_bps = float(h2_state["expected_edge_bps"])
+                live_gate_open = True
+                streak = MIN_CONSECUTIVE_PROMOTED_GENS
+                for rep in result["replicas"]:
+                    rep["candidate_symbols"] = h2_state["ranked_symbols"]
+                print(
+                    f"[H2-MONITOR] Profile={profile_key} | Signal={h2_state['signal']} | {h2_state['summary']}",
+                    flush=True,
+                )
+            elif NN_USE_META_LABELER:
+                meta_score = score_live_candidates(task.candidate_symbols, profile_key)
+                if meta_score is not None:
+                    confidence = max(0.0, round(float(meta_score["confidence"]) - exec_penalty, 4))
+                    top_edge_bps = float(meta_score["expected_edge_bps"])
+                    for rep in result["replicas"]:
+                        rep["candidate_symbols"] = meta_score["ranked_symbols"]
+                    print(
+                        f"[META-LABELER] Profile={profile_key} | Best={meta_score['best_symbol']} | "
+                        f"P(win)={confidence*100:.1f}% | Edge={top_edge_bps:.1f}bps | Regime={meta_score['regime']}",
+                        flush=True,
+                    )
 
             if task.command == TaskCommandType.RECALCULATE_POOL:
                 cur.execute(

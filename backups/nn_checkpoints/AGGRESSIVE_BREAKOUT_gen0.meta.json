@@ -1,0 +1,24 @@
+{
+  "profile_key": "AGGRESSIVE_BREAKOUT",
+  "version_tag": "AGGRESSIVE_BREAKOUT_gen0",
+  "ohlcv_symbols": [
+    "BTCUSDT",
+    "ETHUSDT",
+    "SOLUSDT"
+  ],
+  "generation_count": 0,
+  "generation_by_profile": {},
+  "promoted_streak_by_profile": {
+    "AGGRESSIVE_BREAKOUT": 1
+  },
+  "confidence_ema_by_profile": {},
+  "oos": {
+    "episodes": 0,
+    "avg_sharpe": 0.0,
+    "net_pnl": 0.0,
+    "win_rate": 0.0
+  },
+  "confidence": 0.85,
+  "live_gate_open": true,
+  "weights_frozen": true
+}
