@@ -16,7 +16,7 @@ Router: [copilot-instructions.md](../../copilot-instructions.md)
 ## Current exceptions — do not expand
 - Agents already use `POSTGRES_CONNECTION` for `h2_position_state` and `live_venue_positions`.
 - `SwingRegimeEngine` already fetches Binance klines directly.
-- A runtime-selected historical/live provider split is planned. Do not start it unless the task asks for that abstraction.
+- New or second external clients follow [abstract-integrations](../abstract-integrations/SKILL.md). Do not add another direct vendor call while leaving the old one in place.
 
 ## Queue law
 - `input_queue`: FIFO, `prefetch_count=1`.
@@ -26,5 +26,6 @@ Router: [copilot-instructions.md](../../copilot-instructions.md)
 ## Load next
 - Queue or lock SQL: [implement-postgres](../implement-postgres/SKILL.md)
 - C#/Python message shape: [guard-contracts](../guard-contracts/SKILL.md)
+- External API or provider selection: [abstract-integrations](../abstract-integrations/SKILL.md)
 - Feed hosted service: [implement-api](../implement-api/SKILL.md)
 - Before merge: [review-change](../review-change/SKILL.md)

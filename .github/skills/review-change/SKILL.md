@@ -17,7 +17,7 @@ Router: [copilot-instructions.md](../../copilot-instructions.md)
 - Live arming: no `REVX_DRY_RUN=false`, no `tooling/runner.sh`, no agent recreate.
 - Entry and exit: new gates cover both fresh entries and carry-over buys, and never block exits.
 - Queue law, brain purity, contract parity, and lock SQL match the linked skill.
-- New paid APIs, cloud SDKs, or market-data vendors are rejected.
+- A new external client is behind a config-selected strategy. Vendor names do not leak into callers. See [abstract-integrations](../abstract-integrations/SKILL.md).
 - Tests named in [verify-tests](../verify-tests/SKILL.md) were run, or the gap is stated.
 
 ## Load next

@@ -12,7 +12,7 @@ Router: [copilot-instructions.md](../../copilot-instructions.md)
 - DTOs stay in `QuantCore.Contracts` as sealed records or readonly record structs.
 - Pass `CancellationToken` into Npgsql, Dapper, and RabbitMQ calls.
 - Serve `quant-ui` from Kestrel. Do not add a UI container.
-- New market-data code goes behind the existing feed service. Do not add a second Binance client.
+- New market-data code goes behind a reader selected at startup. Load [abstract-integrations](../abstract-integrations/SKILL.md) before adding or moving a feed client.
 - Repository and queue behavior is proven with Testcontainers, not mocks.
 
 ## Load next

@@ -12,7 +12,7 @@ Router: [copilot-instructions.md](../../copilot-instructions.md)
 - `adapter/` validates with Pydantic v2 before calling the brain.
 - Stream histories with generators. Do not materialize multi-year lists.
 - Write checkpoints through `io.BytesIO` to Postgres `BYTEA`.
-- Historical Binance ZIP parsing stays in `quant_nn_engine/data/`. Do not duplicate it in the worker.
+- Historical archive reads stay behind one reader in `quant_nn_engine/data/`. Load [abstract-integrations](../abstract-integrations/SKILL.md) before adding another source.
 - Keep the 8 GB M1 constraint: no new GPU-only dependency on the default path.
 
 ## Load next

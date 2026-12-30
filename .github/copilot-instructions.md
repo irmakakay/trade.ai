@@ -31,6 +31,7 @@ Other agents start at [AGENTS.md](../AGENTS.md), which points here.
 | `src/quant-ui/**` | [implement-react-ui](skills/implement-react-ui/SKILL.md) |
 | Wire DTO, schema, or WebSocket payload | [guard-contracts](skills/guard-contracts/SKILL.md) |
 | Compose, queues, feed ownership, secrets | [guard-architecture](skills/guard-architecture/SKILL.md) |
+| External API, venue, or market-data provider | [abstract-integrations](skills/abstract-integrations/SKILL.md) |
 | Choose or run tests | [verify-tests](skills/verify-tests/SKILL.md) |
 
 Path-scoped copies of this route live in `.github/instructions/`. They point at the same skills and do not add rules.

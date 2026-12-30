@@ -12,6 +12,7 @@ Load one skill, then follow only the links that match the task:
 - React UI: [.github/skills/implement-react-ui/SKILL.md](../.github/skills/implement-react-ui/SKILL.md)
 - Contracts: [.github/skills/guard-contracts/SKILL.md](../.github/skills/guard-contracts/SKILL.md)
 - Boundaries: [.github/skills/guard-architecture/SKILL.md](../.github/skills/guard-architecture/SKILL.md)
+- External APIs: [.github/skills/abstract-integrations/SKILL.md](../.github/skills/abstract-integrations/SKILL.md)
 - Tests: [.github/skills/verify-tests/SKILL.md](../.github/skills/verify-tests/SKILL.md)
 
 Files in `skills/references/` are redirects. Do not add new rules there.

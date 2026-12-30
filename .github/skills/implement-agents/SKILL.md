@@ -14,7 +14,7 @@ Router: [copilot-instructions.md](../../copilot-instructions.md)
 - Carry-over incremental buys are a second entry path. A new entry gate must cover both paths.
 - Sells must still reach the live gateway when a reserved position exists.
 - Do not flip `REVX_DRY_RUN`, run `tooling/runner.sh`, or recreate the agent container unless the user explicitly asks to arm live trading.
-- Do not add a new Postgres table or Binance client here without loading the linked guard skill.
+- A new venue, auth scheme, or market-data client uses the existing gateway dispatch. Load [abstract-integrations](../abstract-integrations/SKILL.md) first.
 
 ## Load next
 - Position or ledger SQL: [implement-postgres](../implement-postgres/SKILL.md)
