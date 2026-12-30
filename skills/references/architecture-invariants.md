@@ -1,4 +1,6 @@
-# Architecture Invariants
-1. **Single Data Gateway**: Only `QuantCore.Api` connects to external Binance WebSockets/archives and Postgres locks.
-2. **Queue State Law**: `input_queue` is FIFO (`prefetch_count=1`). `output_queue` enforces `x-max-length: 1` and `x-overflow: drop-head` with a fallback check: if `message_count == 0` after terminal transition, re-publish terminal status.
-3. **Adapter vs. Brain Separation**: `src/quant_nn_worker/brain/` must have ZERO database or AMQP imports.
+# Redirect
+
+Rules moved. Read [.github/skills/guard-architecture/SKILL.md](../../.github/skills/guard-architecture/SKILL.md).
+
+Start at [.github/copilot-instructions.md](../../.github/copilot-instructions.md) if you have not already.
+
