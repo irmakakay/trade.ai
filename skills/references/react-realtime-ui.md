@@ -1,3 +1,6 @@
-# React 18 Real-Time Canvas UI Practices
-1. Never store high-frequency tick updates in React `useState`.
-2. Route WebSocket `MARKET_TICK` and `AGENT_MOVE` frames directly into `useRef` instances bound to `lightweight-charts` canvas APIs (`seriesRef.current.update()`).
+# Redirect
+
+Rules moved. Read [.github/skills/implement-react-ui/SKILL.md](../../.github/skills/implement-react-ui/SKILL.md).
+
+Start at [.github/copilot-instructions.md](../../.github/copilot-instructions.md) if you have not already.
+

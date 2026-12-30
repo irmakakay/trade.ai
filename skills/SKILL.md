@@ -1,17 +1,18 @@
-# QuantCore Agent Skill Router (Single Entrypoint)
+# Skill index
 
-## 1. Global LLM Response & Token Contract (MANDATORY)
-- **Zero Fluff**: Never output greetings, conversational filler, or unrequested summaries.
-- **Compact Output**: Respond with telegraphic bullets or minimal code diffs. Omit unchanged functions.
-- **Ask Before Assuming**: If critical ambiguity exists, ask max 2 one-line questions and stop.
-- **Requirement 0 ($0 Spend)**: Never introduce paid APIs, cloud SDKs, or subscription market feeds.
+Do not treat this file as a rule set. The router is [.github/copilot-instructions.md](../.github/copilot-instructions.md).
 
-## 2. Progressive Reference Tree (Lazy-Load ONLY Relevant Leaf)
-Do NOT read all files below. Read strictly the reference matching your active file target:
-- Editing system boundaries, queues, or Docker topology -> `skills/references/architecture-invariants.md`
-- Editing `src/QuantCore.Api/**`, `src/QuantCore.Contracts/**` or `src/QuantCore.Agents/**` -> `skills/references/dotnet-api-practices.md`
-- Editing `src/quant_nn_worker/**` or `src/quant_nn_engine/**` -> `skills/references/python-nn-practices.md`
-- Editing `migrations/**` or SQL queries -> `skills/references/postgres-concurrency.md`
-- Editing `src/quant-ui/**` -> `skills/references/react-realtime-ui.md`
-- Editing `tests/**` or `.github/workflows/**` -> `skills/references/testing-and-cicd.md`
-- Generating explanations or reviews -> `skills/references/communication-style.md`
+Load one skill, then follow only the links that match the task:
+
+- Review: [.github/skills/review-change/SKILL.md](../.github/skills/review-change/SKILL.md)
+- Api: [.github/skills/implement-api/SKILL.md](../.github/skills/implement-api/SKILL.md)
+- Agents and H2: [.github/skills/implement-agents/SKILL.md](../.github/skills/implement-agents/SKILL.md)
+- Python NN: [.github/skills/implement-python-nn/SKILL.md](../.github/skills/implement-python-nn/SKILL.md)
+- Postgres: [.github/skills/implement-postgres/SKILL.md](../.github/skills/implement-postgres/SKILL.md)
+- React UI: [.github/skills/implement-react-ui/SKILL.md](../.github/skills/implement-react-ui/SKILL.md)
+- Contracts: [.github/skills/guard-contracts/SKILL.md](../.github/skills/guard-contracts/SKILL.md)
+- Boundaries: [.github/skills/guard-architecture/SKILL.md](../.github/skills/guard-architecture/SKILL.md)
+- Tests: [.github/skills/verify-tests/SKILL.md](../.github/skills/verify-tests/SKILL.md)
+
+Files in `skills/references/` are redirects. Do not add new rules there.
+
